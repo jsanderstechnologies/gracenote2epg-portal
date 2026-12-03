@@ -41,7 +41,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "relogs": "30",
     "rexmltv": "7",
     "reconf": "10",
-    "dlworkers": "auto",
+    "dlworkers": "1",
     "dlthreshold": "auto",
 }
 
