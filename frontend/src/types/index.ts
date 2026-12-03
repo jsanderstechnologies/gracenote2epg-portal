@@ -151,12 +151,34 @@ export interface LineupDetectResult {
   location_source: string;
   tvtv_lineup_id: string;
   api_lineup_id: string;
+  headend_id?: string;
   device_type: string;
   description: string;
   tvtv_url: string;
   validation_base_url: string;
   instructions: string[];
   sample_api_url: string;
+}
+
+export interface LineupOption {
+  lineupid: string;
+  display_id: string;
+  api_lineup_id: string;
+  headend_id: string;
+  device: string;
+  type: string;
+  name: string;
+  location: string;
+  tvtv_url: string;
+}
+
+export interface LineupSearchResponse {
+  country: string;
+  postal_code: string;
+  resolved_city: string | null;
+  resolved_province: string | null;
+  tvtv_url: string;
+  lineups: LineupOption[];
 }
 
 export interface TvhTestResult {

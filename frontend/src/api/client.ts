@@ -7,6 +7,7 @@ import type {
   GracenoteSettings,
   ImageSourceItem,
   LineupDetectResult,
+  LineupSearchResponse,
   LogTailResponse,
   ProfileConfigResponse,
   ProfileDashboard,
@@ -108,6 +109,11 @@ export const api = {
     request<LineupDetectResult>('/api/tools/detect-lineup', {
       method: 'POST',
       body: JSON.stringify({ postal_code, lineupid }),
+    }),
+  searchLineups: (postal_code: string) =>
+    request<LineupSearchResponse>('/api/tools/search-lineups', {
+      method: 'POST',
+      body: JSON.stringify({ postal_code }),
     }),
   testTvheadend: (payload: { url: string; port: string; username?: string; password?: string }) =>
     request<TvhTestResult>('/api/tools/test-tvh', {

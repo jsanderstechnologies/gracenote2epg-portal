@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Save,
   Search,
@@ -15,6 +15,8 @@ import {
   CheckCircle2,
   AlertCircle,
   Loader2,
+  Tv,
+  Check,
 } from 'lucide-react';
 import { api, formatBytes, formatDateTime } from '../api/client';
 import type {
@@ -22,8 +24,35 @@ import type {
   GracenoteSettings,
   ImageSourceItem,
   LineupDetectResult,
+  LineupOption,
+  LineupSearchResponse,
   TvhTestResult,
 } from '../types';
+
+const POSTAL_VALID_RE = /^(\d{5}|[A-Za-z]\d[A-Za-z]\s?\d[A-Za-z]\d)$/;
+
+function renderTextWithLinks(text: string, fallbackHref?: string): React.ReactNode {
+  const parts = text.split(/(https?:\/\/[^\s]+)/g);
+  return parts.map((part, idx) => {
+    if (/^https?:\/\//i.test(part)) {
+      const href = fallbackHref && (part === 'https://www.tvtv.us/' || part === 'https://www.tvtv.ca/')
+        ? fallbackHref
+        : part;
+      return (
+        <a
+          key={idx}
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-sky-400 hover:text-sky-300 underline underline-offset-2"
+        >
+          {part}
+        </a>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
 
 interface ConfigPageProps {
   profileId: string;
@@ -52,6 +81,12 @@ export const ConfigPage: React.FC<ConfigPageProps> = ({
   const [detecting, setDetecting] = useState(false);
   const [lineupResult, setLineupResult] = useState<LineupDetectResult | null>(null);
 
+  const [searchingLineups, setSearchingLineups] = useState(false);
+  const [lineupSearch, setLineupSearch] = useState<LineupSearchResponse | null>(null);
+  const [lineupSearchError, setLineupSearchError] = useState('');
+  const [lineupTypeFilter, setLineupTypeFilter] = useState<string>('ALL');
+  const [lineupQuery, setLineupQuery] = useState('');
+
   const [testingTvh, setTestingTvh] = useState(false);
   const [tvhResult, setTvhResult] = useState<TvhTestResult | null>(null);
 
@@ -65,6 +100,8 @@ export const ConfigPage: React.FC<ConfigPageProps> = ({
       setBackups(res.backups);
       setConfigPath(res.config_path);
       setLineupResult(null);
+      setLineupSearch(null);
+      setLineupSearchError('');
       setTvhResult(null);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load configuration');
@@ -76,6 +113,101 @@ export const ConfigPage: React.FC<ConfigPageProps> = ({
   useEffect(() => {
     loadConfig();
   }, [profileId]);
+
+  // Automatically search available Gracenote lineups when a valid ZIP/postal code is entered
+  useEffect(() => {
+    const zip = (settings?.zipcode || '').trim();
+    if (!POSTAL_VALID_RE.test(zip)) {
+      setLineupSearch(null);
+      setLineupSearchError('');
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setSearchingLineups(true);
+      setLineupSearchError('');
+      try {
+        const res = await api.searchLineups(zip);
+        if (!cancelled) {
+          setLineupSearch(res);
+          setLineupTypeFilter('ALL');
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setLineupSearchError(
+            err instanceof Error ? err.message : 'Unable to fetch lineups for this location'
+          );
+        }
+      } finally {
+        if (!cancelled) setSearchingLineups(false);
+      }
+    }, 450);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [settings?.zipcode]);
+
+  const handleManualLineupSearch = async () => {
+    const zip = (settings?.zipcode || '').trim();
+    if (!zip) return;
+    setSearchingLineups(true);
+    setLineupSearchError('');
+    try {
+      const res = await api.searchLineups(zip);
+      setLineupSearch(res);
+      setLineupTypeFilter('ALL');
+      notify('success', `Found ${res.lineups.length} lineup(s) for ${res.postal_code}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lineup search failed';
+      setLineupSearchError(msg);
+      notify('error', msg);
+    } finally {
+      setSearchingLineups(false);
+    }
+  };
+
+  const handleSelectLineup = (opt: LineupOption) => {
+    setField('lineupid', opt.lineupid);
+    notify('info', `Selected "${opt.name}" (${opt.lineupid}) — click Save Changes to apply`);
+  };
+
+  const lineupTypes = useMemo(() => {
+    if (!lineupSearch) return ['ALL'];
+    const types = Array.from(new Set(lineupSearch.lineups.map((l) => l.type)));
+    return ['ALL', ...types];
+  }, [lineupSearch]);
+
+  const filteredLineups = useMemo(() => {
+    if (!lineupSearch) return [];
+    const q = lineupQuery.trim().toLowerCase();
+    return lineupSearch.lineups.filter((l) => {
+      if (lineupTypeFilter !== 'ALL' && l.type !== lineupTypeFilter) return false;
+      if (!q) return true;
+      return (
+        l.name.toLowerCase().includes(q) ||
+        l.location.toLowerCase().includes(q) ||
+        l.lineupid.toLowerCase().includes(q) ||
+        l.display_id.toLowerCase().includes(q)
+      );
+    });
+  }, [lineupSearch, lineupTypeFilter, lineupQuery]);
+
+  const isLineupSelected = (opt: LineupOption) => {
+    const current = (settings?.lineupid || 'auto').trim().toLowerCase();
+    if (opt.lineupid === 'auto') {
+      return (
+        current === 'auto' ||
+        current === opt.display_id.toLowerCase() ||
+        current === opt.api_lineup_id.toLowerCase()
+      );
+    }
+    return (
+      current === opt.lineupid.toLowerCase() ||
+      current === opt.display_id.toLowerCase() ||
+      current === opt.api_lineup_id.toLowerCase()
+    );
+  };
 
   const setField = <K extends keyof GracenoteSettings>(key: K, val: GracenoteSettings[K]) => {
     setSettings((prev) => (prev ? { ...prev, [key]: val } : prev));
@@ -240,22 +372,48 @@ export const ConfigPage: React.FC<ConfigPageProps> = ({
               <div>
                 <h2 className="text-base font-semibold text-white">Location & Lineup</h2>
                 <p className="text-xs text-slate-400">
-                  US 5-digit ZIP or Canadian postal code with OTA auto-detection or cable/satellite provider ID.
+                  Enter a US 5-digit ZIP or Canadian postal code to automatically list available OTA, Cable, and Satellite lineups.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={handleDetectLineup}
-                disabled={detecting}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 transition cursor-pointer"
-              >
-                {detecting ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Search className="w-3.5 h-3.5" />
+              <div className="flex flex-wrap items-center gap-2">
+                {lineupSearch?.tvtv_url && (
+                  <a
+                    href={lineupSearch.tvtv_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 hover:bg-slate-800 px-3 py-1.5 text-xs font-medium text-sky-300 transition"
+                  >
+                    Open {lineupSearch.country === 'CAN' ? 'tvtv.ca' : 'tvtv.us'} ({lineupSearch.postal_code})
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
                 )}
-                Detect / Test Lineup
-              </button>
+                <button
+                  type="button"
+                  onClick={handleManualLineupSearch}
+                  disabled={searchingLineups}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 transition cursor-pointer"
+                >
+                  {searchingLineups ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5" />
+                  )}
+                  Search Lineups
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDetectLineup}
+                  disabled={detecting}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 hover:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition cursor-pointer"
+                >
+                  {detecting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Tv className="w-3.5 h-3.5 text-sky-400" />
+                  )}
+                  Verify Selected
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -275,7 +433,7 @@ export const ConfigPage: React.FC<ConfigPageProps> = ({
                 <input
                   value={settings.lineupid}
                   onChange={(e) => setField('lineupid', e.target.value)}
-                  placeholder="auto, USA-OTA92101, CAN-0005993-X"
+                  placeholder="auto, USA-CA04486-X, CAN-0004980-X"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white font-mono focus:border-sky-500 focus:outline-none"
                 />
               </div>
@@ -294,6 +452,144 @@ export const ConfigPage: React.FC<ConfigPageProps> = ({
               </div>
             </div>
 
+            {/* Auto-discovered Lineups Picker */}
+            {(searchingLineups || lineupSearch || lineupSearchError) && (
+              <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                    {searchingLineups ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
+                        <span>Searching available lineups for {settings.zipcode}…</span>
+                      </>
+                    ) : lineupSearch ? (
+                      <>
+                        <Tv className="w-3.5 h-3.5 text-sky-400" />
+                        <span>
+                          Available Lineups
+                          {lineupSearch.resolved_city
+                            ? ` — ${lineupSearch.resolved_city}, ${lineupSearch.resolved_province}`
+                            : ''}{' '}
+                          ({lineupSearch.postal_code})
+                        </span>
+                        <span className="text-[11px] font-normal text-slate-400">
+                          · {lineupSearch.lineups.length} found
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-rose-300">Lineup search failed</span>
+                    )}
+                  </div>
+
+                  {lineupSearch && lineupTypes.length > 2 && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      {lineupTypes.map((tp) => (
+                        <button
+                          key={tp}
+                          type="button"
+                          onClick={() => setLineupTypeFilter(tp)}
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                            lineupTypeFilter === tp
+                              ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                              : 'bg-slate-900 text-slate-400 border border-slate-800 hover:text-white'
+                          }`}
+                        >
+                          {tp}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {lineupSearchError && (
+                  <div className="flex items-center gap-2 text-xs text-rose-300">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{lineupSearchError}</span>
+                  </div>
+                )}
+
+                {lineupSearch && lineupSearch.lineups.length > 6 && (
+                  <div className="relative max-w-sm">
+                    <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2" />
+                    <input
+                      value={lineupQuery}
+                      onChange={(e) => setLineupQuery(e.target.value)}
+                      placeholder="Filter providers by name or ID…"
+                      className="w-full rounded-lg border border-slate-800 bg-slate-900 pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                {lineupSearch && filteredLineups.length > 0 && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-72 overflow-y-auto pr-1">
+                    {filteredLineups.map((opt) => {
+                      const active = isLineupSelected(opt);
+                      return (
+                        <div
+                          key={`${opt.lineupid}-${opt.name}`}
+                          onClick={() => handleSelectLineup(opt)}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              handleSelectLineup(opt);
+                            }
+                          }}
+                          className={`group flex items-start justify-between gap-2.5 rounded-xl border p-3 transition cursor-pointer ${
+                            active
+                              ? 'border-sky-500/70 bg-sky-500/15'
+                              : 'border-slate-800 bg-slate-900/70 hover:border-slate-600'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span
+                                className={`text-[10px] font-semibold px-1.5 py-0.5 rounded uppercase ${
+                                  opt.type === 'OTA'
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : opt.type === 'CABLE'
+                                    ? 'bg-indigo-500/20 text-indigo-300'
+                                    : 'bg-amber-500/20 text-amber-300'
+                                }`}
+                              >
+                                {opt.type}
+                              </span>
+                              <span className="text-xs font-semibold text-white truncate">
+                                {opt.name}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-400">
+                              <code className="font-mono text-slate-300">{opt.lineupid}</code>
+                              {opt.location && <span className="truncate">· {opt.location}</span>}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {active && (
+                              <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-500 text-slate-950">
+                                <Check className="w-3 h-3" /> Selected
+                              </span>
+                            )}
+                            <a
+                              href={opt.tvtv_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              title={`Open ${opt.name} on ${lineupSearch.country === 'CAN' ? 'tvtv.ca' : 'tvtv.us'}`}
+                              className="p-1.5 rounded-lg border border-slate-700/80 bg-slate-950 hover:bg-slate-800 text-sky-400 hover:text-sky-300 transition"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             {lineupResult && (
               <div className="rounded-xl border border-sky-500/30 bg-sky-950/30 p-4 text-xs space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -306,10 +602,11 @@ export const ConfigPage: React.FC<ConfigPageProps> = ({
                   <a
                     href={lineupResult.tvtv_url}
                     target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300 underline underline-offset-2"
                   >
-                    Open tvtv lookup <ExternalLink className="w-3 h-3" />
+                    Open tvtv guide for {lineupResult.postal_code}{' '}
+                    <ExternalLink className="w-3 h-3" />
                   </a>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-slate-300">
@@ -325,7 +622,7 @@ export const ConfigPage: React.FC<ConfigPageProps> = ({
                 {lineupResult.instructions.length > 0 && (
                   <ul className="list-disc list-inside text-slate-400 space-y-0.5 pt-1">
                     {lineupResult.instructions.map((ins, i) => (
-                      <li key={i}>{ins}</li>
+                      <li key={i}>{renderTextWithLinks(ins, lineupResult.tvtv_url)}</li>
                     ))}
                   </ul>
                 )}

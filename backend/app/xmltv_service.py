@@ -345,7 +345,7 @@ def fetch_live_stations(profile_id: str) -> Dict[str, Any]:
         "isOverride": "true",
         "userId": "-",
         "lineupId": lineup_info["api_lineup_id"],
-        "headendId": "lineupId",
+        "headendId": lineup_info.get("headend_id", "lineupId"),
         "device": lineup_info["device_type"],
         "languagecode": "en",
     }

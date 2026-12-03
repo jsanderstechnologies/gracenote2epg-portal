@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from ..auth import require_auth
 from ..database import get_db
-from ..integrations import detect_lineup, test_tvheadend_connection
+from ..integrations import detect_lineup, search_lineups, test_tvheadend_connection
 from ..profiles import (
     list_config_backups,
     read_config,
@@ -99,12 +99,26 @@ def restore_backup(profile_id: str, filename: str):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+class LineupSearchRequest(BaseModel):
+    postal_code: str
+
+
 @router.post("/tools/detect-lineup")
 def tool_detect_lineup(payload: LineupDetectRequest):
     try:
         return detect_lineup(payload.postal_code, payload.lineupid)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/tools/search-lineups")
+def tool_search_lineups(payload: LineupSearchRequest):
+    try:
+        return search_lineups(payload.postal_code)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Lineup search failed: {exc}") from exc
 
 
 @router.post("/tools/test-tvh")

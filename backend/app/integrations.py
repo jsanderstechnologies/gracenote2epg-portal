@@ -10,6 +10,36 @@ import requests
 from requests.auth import HTTPDigestAuth
 
 
+GRACENOTE_PROVIDER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://tvlistings.gracenote.com/",
+}
+
+
+def extract_headend_id(normalized_lineup_id: str) -> str:
+    """Extract Gracenote headendId (OTA uses 'lineupId'; Cable/Sat uses provider code)."""
+    if not normalized_lineup_id or "OTA" in normalized_lineup_id.upper():
+        return "lineupId"
+    parts = normalized_lineup_id.split("-")
+    if len(parts) >= 3 and parts[1] and not parts[1].upper().startswith("OTA"):
+        return parts[1]
+    return "lineupId"
+
+
+def _build_tvtv_provider_url(base_tvtv_url: str, tvtv_id: str) -> str:
+    """Swap the trailing /lu... segment of an auto-resolved tvtv URL for a specific lineup."""
+    if not base_tvtv_url:
+        return "https://www.tvtv.us/"
+    idx = base_tvtv_url.rfind("/lu")
+    if idx != -1 and tvtv_id:
+        return f"{base_tvtv_url[:idx]}/lu{tvtv_id}"
+    return base_tvtv_url
+
+
 def detect_lineup(postal_code: str, lineupid: str = "auto") -> Dict[str, Any]:
     """Resolve ZIP/postal code into OTA lineup details, city/province, and validation URLs."""
     raw = (postal_code or "").strip()
@@ -31,12 +61,19 @@ def detect_lineup(postal_code: str, lineupid: str = "auto") -> Dict[str, Any]:
         mgr = LineupManager()
         auto_cfg = mgr.get_auto_lineup_config(clean, country)
         normalized = mgr.normalize_lineup_id(lineupid or "auto", country, clean)
+        headend_id = extract_headend_id(normalized)
         device_type = mgr.detect_device_type(normalized)
         description = mgr.generate_description(normalized, country)
         validation = mgr.generate_validation_urls(clean, country)
         api_cfg = dict(auto_cfg)
         api_cfg["api_lineup_id"] = normalized
         sample_api_url = mgr.generate_gracenote_api_url(api_cfg, int(time.time()))
+        tvtv_id = (
+            auto_cfg.get("tvtv_lineup_id")
+            if not lineupid or lineupid.lower() == "auto"
+            else normalized.removesuffix("-DEFAULT")
+        )
+        tvtv_url = _build_tvtv_provider_url(auto_cfg.get("tvtv_url", ""), tvtv_id or "")
 
         return {
             "country": country,
@@ -44,11 +81,12 @@ def detect_lineup(postal_code: str, lineupid: str = "auto") -> Dict[str, Any]:
             "resolved_city": auto_cfg.get("resolved_city"),
             "resolved_province": auto_cfg.get("resolved_province"),
             "location_source": auto_cfg.get("location_source", "auto_resolved"),
-            "tvtv_lineup_id": auto_cfg.get("tvtv_lineup_id"),
+            "tvtv_lineup_id": tvtv_id,
             "api_lineup_id": normalized,
+            "headend_id": headend_id,
             "device_type": device_type,
             "description": description,
-            "tvtv_url": auto_cfg.get("tvtv_url"),
+            "tvtv_url": tvtv_url,
             "validation_base_url": validation.get("base_url"),
             "instructions": validation.get("instructions", []),
             "sample_api_url": sample_api_url,
@@ -62,6 +100,7 @@ def detect_lineup(postal_code: str, lineupid: str = "auto") -> Dict[str, Any]:
             normalized = f"{lineupid}-DEFAULT"
         else:
             normalized = lineupid
+        headend_id = extract_headend_id(normalized)
         device_type = "X" if normalized.endswith("-X") else "-"
         base_url = "https://www.tvtv.ca/" if country == "CAN" else "https://www.tvtv.us/"
         return {
@@ -72,6 +111,7 @@ def detect_lineup(postal_code: str, lineupid: str = "auto") -> Dict[str, Any]:
             "location_source": "fallback",
             "tvtv_lineup_id": tvtv_lineup_id,
             "api_lineup_id": normalized,
+            "headend_id": headend_id,
             "device_type": device_type,
             "description": (
                 f"Cable/Satellite Provider ({country})"
@@ -88,9 +128,94 @@ def detect_lineup(postal_code: str, lineupid: str = "auto") -> Dict[str, Any]:
             "sample_api_url": (
                 f"https://tvlistings.gracenote.com/api/grid?aid=orbebb&country={country}"
                 f"&postalCode={clean}&time={int(time.time())}&timespan=3&isOverride=true"
-                f"&userId=-&lineupId={normalized}&headendId=lineupId"
+                f"&userId=-&lineupId={normalized}&headendId={headend_id}"
             ),
         }
+
+
+def search_lineups(postal_code: str, timeout: int = 12) -> Dict[str, Any]:
+    """Query Gracenote for all available OTA, Cable, and Satellite lineups at a ZIP/postal code."""
+    base_info = detect_lineup(postal_code, "auto")
+    country = base_info["country"]
+    clean = base_info["postal_code"]
+    ota_tvtv_url = base_info["tvtv_url"]
+    ota_tvtv_id = base_info["tvtv_lineup_id"]
+
+    url = (
+        f"https://tvlistings.gracenote.com/gapzap_webapi/api/Providers/"
+        f"getPostalCodeProviders/{country}/{clean}/gapzap/en"
+    )
+    resp = requests.get(url, headers=GRACENOTE_PROVIDER_HEADERS, timeout=timeout)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Gracenote provider lookup returned HTTP {resp.status_code}")
+
+    payload = resp.json()
+    raw_providers = payload.get("Providers", []) if isinstance(payload, dict) else []
+
+    lineups = []
+    seen_ids = set()
+
+    for prov in raw_providers:
+        ptype = str(prov.get("type") or "").strip().upper()
+        name = str(prov.get("name") or "").strip()
+        location = str(prov.get("location") or "").strip()
+        headend = str(prov.get("headendId") or "").strip()
+        device = str(prov.get("device") or "").strip()
+
+        if ptype == "OTA" or headend.lower() == "lineupid":
+            config_lineupid = "auto"
+            display_id = ota_tvtv_id
+            api_id = base_info["api_lineup_id"]
+            tvtv_link = ota_tvtv_url
+            norm_device = "-"
+            norm_headend = "lineupId"
+        else:
+            if not headend:
+                continue
+            if device.upper() == "X":
+                config_lineupid = f"{country}-{headend}-X"
+                display_id = config_lineupid
+                api_id = config_lineupid
+                norm_device = "X"
+            else:
+                config_lineupid = f"{country}-{headend}-DEFAULT"
+                display_id = f"{country}-{headend}"
+                api_id = config_lineupid
+                norm_device = "-"
+            tvtv_link = _build_tvtv_provider_url(ota_tvtv_url, display_id)
+            norm_headend = headend
+
+        dedupe_key = (config_lineupid, name)
+        if dedupe_key in seen_ids:
+            continue
+        seen_ids.add(dedupe_key)
+
+        lineups.append(
+            {
+                "lineupid": config_lineupid,
+                "display_id": display_id,
+                "api_lineup_id": api_id,
+                "headend_id": norm_headend,
+                "device": norm_device,
+                "type": ptype or "OTHER",
+                "name": name or display_id,
+                "location": location or (
+                    f"{base_info['resolved_city']}, {base_info['resolved_province']}"
+                    if base_info.get("resolved_city")
+                    else ""
+                ),
+                "tvtv_url": tvtv_link,
+            }
+        )
+
+    return {
+        "country": country,
+        "postal_code": clean,
+        "resolved_city": base_info.get("resolved_city"),
+        "resolved_province": base_info.get("resolved_province"),
+        "tvtv_url": ota_tvtv_url,
+        "lineups": lineups,
+    }
 
 
 def test_tvheadend_connection(

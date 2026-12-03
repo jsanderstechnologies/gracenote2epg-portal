@@ -152,6 +152,53 @@ def test_lineup_detection_us_and_canada(client):
     assert r_bad.status_code == 400
 
 
+def test_search_lineups_endpoint(client, monkeypatch):
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "Providers": [
+                    {
+                        "type": "OTA",
+                        "device": "",
+                        "lineupId": "USA-lineupId-DEFAULT",
+                        "name": "Local Over the Air Broadcast",
+                        "location": "",
+                        "headendId": "lineupId",
+                    },
+                    {
+                        "type": "CABLE",
+                        "device": "X",
+                        "lineupId": "USA-CA04486-DEFAULT",
+                        "name": "Cox Comm South County - Digital",
+                        "location": "San Diego",
+                        "headendId": "CA04486",
+                    },
+                    {
+                        "type": "SATELLITE",
+                        "device": "X",
+                        "lineupId": "USA-DISH825-DEFAULT",
+                        "name": "DISH San Diego - Satellite",
+                        "location": "San Diego",
+                        "headendId": "DISH825",
+                    },
+                ]
+            }
+
+    monkeypatch.setattr("app.integrations.requests.get", lambda *a, **kw: _FakeResp())
+    r = client.post("/api/tools/search-lineups", json={"postal_code": "92101"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["country"] == "USA"
+    assert len(body["lineups"]) == 3
+    assert body["lineups"][0]["lineupid"] == "auto"
+    assert body["lineups"][1]["lineupid"] == "USA-CA04486-X"
+    assert body["lineups"][1]["headend_id"] == "CA04486"
+    assert body["lineups"][1]["tvtv_url"].endswith("/luUSA-CA04486-X")
+    assert body["lineups"][2]["lineupid"] == "USA-DISH825-X"
+
+
 def test_schedule_crud_and_cron_preview(client):
     prev = client.get("/api/tools/cron-preview", params={"expr": "0 */6 * * *", "count": 4})
     assert prev.status_code == 200
