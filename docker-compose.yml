@@ -1,0 +1,22 @@
+services:
+  gracenote2epg-portal:
+    image: ghcr.io/jsanderstechnologies/gracenote2epg-portal:latest
+    container_name: gracenote2epg-portal
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+    environment:
+      # Container timezone (controls cron schedules & XMLTV timestamps)
+      TZ: America/Chicago
+      # Optional: match host user/group IDs on Linux/NAS bind mounts
+      # PUID: 1000
+      # PGID: 1000
+      # Optional: enable login screen for the web portal (open on LAN if unset)
+      # PORTAL_USER: admin
+      # PORTAL_PASS: changeme
+      # Optional: protect /xmltv.xml and /xmltv/<profile>.xml with ?key=... or X-API-Key
+      # XMLTV_API_KEY: your-secret-feed-key
+      # Default cron expression for newly created profiles
+      DEFAULT_CRON: "0 3 * * *"

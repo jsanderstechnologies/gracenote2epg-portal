@@ -1,0 +1,270 @@
+import type {
+  AuthStatus,
+  BackupItem,
+  CacheOverview,
+  EpgChannel,
+  EpgProgramme,
+  GracenoteSettings,
+  ImageSourceItem,
+  LineupDetectResult,
+  LogTailResponse,
+  ProfileConfigResponse,
+  ProfileDashboard,
+  ProfileSummary,
+  RunRecord,
+  ScheduleInfo,
+  StationDiscoveryResponse,
+  TvhTestResult,
+} from '../types';
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const res = await fetch(url, {
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+    ...options,
+  });
+
+  if (!res.ok) {
+    let detail = `Request failed (${res.status})`;
+    try {
+      const body = await res.json();
+      if (body?.detail) {
+        detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail);
+      }
+    } catch {
+      // ignore JSON parse errors
+    }
+    throw new ApiError(res.status, detail);
+  }
+
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  // Auth
+  getAuthStatus: () => request<AuthStatus>('/api/auth/status'),
+  login: (username: string, password: string) =>
+    request<{ ok: boolean; username: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  // Profiles
+  listProfiles: () => request<{ profiles: ProfileSummary[] }>('/api/profiles'),
+  createProfile: (payload: { id: string; name: string; description?: string; clone_from?: string }) =>
+    request<ProfileSummary>('/api/profiles', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateProfile: (profileId: string, payload: { name: string; description: string }) =>
+    request<ProfileSummary>(`/api/profiles/${encodeURIComponent(profileId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteProfile: (profileId: string) =>
+    request<{ deleted: string }>(`/api/profiles/${encodeURIComponent(profileId)}`, {
+      method: 'DELETE',
+    }),
+  getDashboard: (profileId: string) =>
+    request<ProfileDashboard>(`/api/profiles/${encodeURIComponent(profileId)}/dashboard`),
+
+  // Config
+  getConfig: (profileId: string) =>
+    request<ProfileConfigResponse>(`/api/profiles/${encodeURIComponent(profileId)}/config`),
+  saveConfig: (
+    profileId: string,
+    settings: GracenoteSettings,
+    image_sources: ImageSourceItem[]
+  ) =>
+    request<ProfileConfigResponse>(`/api/profiles/${encodeURIComponent(profileId)}/config`, {
+      method: 'PUT',
+      body: JSON.stringify({ settings, image_sources }),
+    }),
+  saveRawConfig: (profileId: string, raw_xml: string) =>
+    request<ProfileConfigResponse>(`/api/profiles/${encodeURIComponent(profileId)}/config/raw`, {
+      method: 'PUT',
+      body: JSON.stringify({ raw_xml }),
+    }),
+  restoreConfigBackup: (profileId: string, filename: string) =>
+    request<ProfileConfigResponse>(
+      `/api/profiles/${encodeURIComponent(profileId)}/config/backups/${encodeURIComponent(filename)}/restore`,
+      { method: 'POST' }
+    ),
+
+  // Tools
+  detectLineup: (postal_code: string, lineupid = 'auto') =>
+    request<LineupDetectResult>('/api/tools/detect-lineup', {
+      method: 'POST',
+      body: JSON.stringify({ postal_code, lineupid }),
+    }),
+  testTvheadend: (payload: { url: string; port: string; username?: string; password?: string }) =>
+    request<TvhTestResult>('/api/tools/test-tvh', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  previewCron: (expr: string, count = 5) =>
+    request<{ valid: boolean; expr: string; timezone: string; next_runs: string[] }>(
+      `/api/tools/cron-preview?expr=${encodeURIComponent(expr)}&count=${count}`
+    ),
+
+  // Runs
+  listRuns: (profileId: string, limit = 30) =>
+    request<{ profile_id: string; active_run_id: number | null; runs: RunRecord[] }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/runs?limit=${limit}`
+    ),
+  startRun: (
+    profileId: string,
+    options: {
+      days?: number | null;
+      offset?: number | null;
+      refresh_hours?: number | null;
+      norefresh?: boolean;
+      log_level?: string;
+      langdetect?: boolean | null;
+    } = {}
+  ) =>
+    request<{ run_id: number; profile_id: string; trigger: string; status: string; command: string }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/runs`,
+      {
+        method: 'POST',
+        body: JSON.stringify(options),
+      }
+    ),
+  cancelRun: (profileId: string) =>
+    request<{ cancelled: boolean; profile_id: string }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/runs/cancel`,
+      { method: 'POST' }
+    ),
+  getRunDetail: (runId: number) => request<RunRecord>(`/api/runs/${runId}`),
+  deleteRun: (runId: number) =>
+    request<{ deleted: number }>(`/api/runs/${runId}`, { method: 'DELETE' }),
+
+  // Schedule
+  getSchedule: (profileId: string) =>
+    request<ScheduleInfo>(`/api/profiles/${encodeURIComponent(profileId)}/schedule`),
+  saveSchedule: (
+    profileId: string,
+    payload: {
+      enabled: boolean;
+      cron_expr: string;
+      run_on_startup: boolean;
+      log_level: string;
+      refresh_override: string;
+    }
+  ) =>
+    request<ScheduleInfo>(`/api/profiles/${encodeURIComponent(profileId)}/schedule`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  // Stations
+  getStations: (profileId: string) =>
+    request<StationDiscoveryResponse>(`/api/profiles/${encodeURIComponent(profileId)}/stations`),
+  fetchLiveStations: (profileId: string) =>
+    request<StationDiscoveryResponse>(
+      `/api/profiles/${encodeURIComponent(profileId)}/stations/fetch-live`,
+      { method: 'POST' }
+    ),
+  saveStationFilter: (profileId: string, station_ids: string[]) =>
+    request<{ slist: string; count: number }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/stations/filter`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ station_ids }),
+      }
+    ),
+
+  // EPG Inspector
+  getEpgChannels: (profileId: string, q = '') =>
+    request<{ channels: EpgChannel[] }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/epg/channels?q=${encodeURIComponent(q)}`
+    ),
+  getEpgProgrammes: (
+    profileId: string,
+    params: { channel_id?: string; q?: string; limit?: number; offset?: number } = {}
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.channel_id) qs.set('channel_id', params.channel_id);
+    if (params.q) qs.set('q', params.q);
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.offset) qs.set('offset', String(params.offset));
+    return request<{ total: number; items: EpgProgramme[] }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/epg/programmes?${qs.toString()}`
+    );
+  },
+
+  // Cache & Backups
+  getCacheOverview: (profileId: string) =>
+    request<CacheOverview>(`/api/profiles/${encodeURIComponent(profileId)}/cache`),
+  clearCache: (profileId: string, scope: 'guide' | 'details' | 'backups' | 'all') =>
+    request<{ scope: string; removed_files: number; freed_bytes: number; overview: CacheOverview }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/cache/clear`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ scope }),
+      }
+    ),
+  restoreXmltvBackup: (profileId: string, filename: string) =>
+    request<{ restored: string; size_bytes: number; overview: CacheOverview }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/cache/backups/${encodeURIComponent(filename)}/restore`,
+      { method: 'POST' }
+    ),
+  deleteXmltvBackup: (profileId: string, filename: string) =>
+    request<{ deleted: string; overview: CacheOverview }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/cache/backups/${encodeURIComponent(filename)}`,
+      { method: 'DELETE' }
+    ),
+
+  // Logs
+  listLogs: (profileId: string) =>
+    request<{ files: BackupItem[] }>(`/api/profiles/${encodeURIComponent(profileId)}/logs`),
+  tailLog: (
+    profileId: string,
+    params: { filename?: string; lines?: number; level?: string; search?: string } = {}
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.filename) qs.set('filename', params.filename);
+    if (params.lines) qs.set('lines', String(params.lines));
+    if (params.level) qs.set('level', params.level);
+    if (params.search) qs.set('search', params.search);
+    return request<LogTailResponse>(
+      `/api/profiles/${encodeURIComponent(profileId)}/logs/tail?${qs.toString()}`
+    );
+  },
+};
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+export function formatDateTime(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}

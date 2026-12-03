@@ -1,0 +1,222 @@
+export interface AuthStatus {
+  auth_enabled: boolean;
+  authenticated: boolean;
+  username: string | null;
+  xmltv_key_required: boolean;
+  timezone: string;
+  portal_version: string;
+  gracenote2epg_version: string;
+}
+
+export interface XmltvSummary {
+  exists: boolean;
+  path: string;
+  size_bytes: number;
+  modified_at: string | null;
+  channels_count: number;
+  programmes_count: number;
+  earliest_start: string | null;
+  latest_stop: string | null;
+}
+
+export interface ScheduleInfo {
+  profile_id: string;
+  enabled: boolean;
+  cron_expr: string;
+  run_on_startup: boolean;
+  log_level: 'default' | 'debug' | 'warning';
+  refresh_override: string;
+  last_scheduled_at: string | null;
+  updated_at: string;
+  next_run_at?: string | null;
+  timezone?: string;
+  next_runs?: string[];
+  preview_runs?: string[];
+}
+
+export interface RunRecord {
+  id: number;
+  profile_id: string;
+  trigger: string;
+  status: 'running' | 'success' | 'failed' | 'cancelled' | 'interrupted';
+  command: string;
+  started_at: string;
+  finished_at: string | null;
+  duration_seconds: number | null;
+  exit_code: number | null;
+  stations_count: number | null;
+  episodes_count: number | null;
+  guide_downloaded: number | null;
+  guide_cached: number | null;
+  guide_failed: number | null;
+  series_downloaded: number | null;
+  series_cached: number | null;
+  series_failed: number | null;
+  network_requests: number | null;
+  rate_limited: number | null;
+  error_message: string | null;
+  log_output?: string;
+}
+
+export interface ProfileSummary {
+  id: string;
+  name: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+  zipcode: string;
+  lineupid: string;
+  days: number;
+  xmltv: XmltvSummary;
+  schedule: ScheduleInfo;
+  last_run: RunRecord | null;
+  is_running: boolean;
+  active_run_id: number | null;
+  xmltv_url: string;
+  xmltv_gz_url: string;
+}
+
+export interface BackupItem {
+  filename: string;
+  size_bytes: number;
+  modified_at: string;
+}
+
+export interface CacheOverview {
+  profile_id: string;
+  total_size_bytes: number;
+  guide: { files: number; size_bytes: number };
+  series: { files: number; size_bytes: number };
+  movies: { files: number; size_bytes: number };
+  logs: { files: number; size_bytes: number };
+  xmltv: { exists: boolean; size_bytes: number };
+  xmltv_backups: { files: number; size_bytes: number; items: BackupItem[] };
+  config_backups: { files: number; size_bytes: number; items: BackupItem[] };
+}
+
+export interface ProfileDashboard extends ProfileSummary {
+  recent_runs: RunRecord[];
+  cache: CacheOverview;
+}
+
+export interface ImageSourceItem {
+  url: string;
+  enabled: boolean;
+}
+
+export interface GracenoteSettings {
+  zipcode: string;
+  lineupid: string;
+  days: number;
+  slist: string;
+  stitle: boolean;
+  xdetails: boolean;
+  xdesc: boolean;
+  langdetect: boolean;
+  epgenre: string;
+  epicon: string;
+  tvhoff: boolean;
+  tvhurl: string;
+  tvhport: string;
+  tvhmatch: boolean;
+  chmatch: boolean;
+  usern: string;
+  passw: string;
+  redays: number;
+  refresh: number;
+  logrotate: string;
+  relogs: string;
+  rexmltv: string;
+  reconf: string;
+  dlworkers: string;
+  dlthreshold: string;
+  [key: string]: string | number | boolean;
+}
+
+export interface ProfileConfigResponse {
+  profile_id: string;
+  version: string;
+  config_path: string;
+  settings: GracenoteSettings;
+  image_sources: ImageSourceItem[];
+  raw_xml: string;
+  backups: BackupItem[];
+}
+
+export interface LineupDetectResult {
+  country: string;
+  postal_code: string;
+  resolved_city: string | null;
+  resolved_province: string | null;
+  location_source: string;
+  tvtv_lineup_id: string;
+  api_lineup_id: string;
+  device_type: string;
+  description: string;
+  tvtv_url: string;
+  validation_base_url: string;
+  instructions: string[];
+  sample_api_url: string;
+}
+
+export interface TvhTestResult {
+  ok: boolean;
+  status_code: number | null;
+  base_url: string;
+  channel_count: number;
+  sample_channels: { number: string; name: string; enabled: boolean }[];
+  message: string;
+}
+
+export interface StationItem {
+  station_id: string;
+  channel_no: string;
+  call_sign: string;
+  affiliate_name: string;
+  icon: string;
+  events_sample: number;
+  selected: boolean;
+}
+
+export interface StationDiscoveryResponse {
+  source: 'guide_cache' | 'xmltv' | 'live_gracenote' | 'none';
+  source_detail: string;
+  selected_ids: string[];
+  filter_active: boolean;
+  stations: StationItem[];
+}
+
+export interface EpgChannel {
+  channel_id: string;
+  station_id: string;
+  display_names: string[];
+  primary_name: string;
+  channel_number: string;
+  call_sign: string;
+  icon: string;
+  programme_count: number;
+}
+
+export interface EpgProgramme {
+  channel_id: string;
+  channel_name: string;
+  start: string | null;
+  stop: string | null;
+  title: string;
+  subtitle: string;
+  description: string;
+  categories: string[];
+  episode_num: string;
+  rating: string;
+  icon: string;
+  is_new: boolean;
+  is_live: boolean;
+}
+
+export interface LogTailResponse {
+  filename: string;
+  exists: boolean;
+  total_lines: number;
+  returned_lines: number;
+  lines: string[];
+}

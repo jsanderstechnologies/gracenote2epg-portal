@@ -1,0 +1,10 @@
+# Override file for building the Docker image locally from source:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+services:
+  gracenote2epg-portal:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        GRACENOTE2EPG_REPO: https://github.com/jsanderstechnologies/gracenote2epg.git
+        GRACENOTE2EPG_REF: main

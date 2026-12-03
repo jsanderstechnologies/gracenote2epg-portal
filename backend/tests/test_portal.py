@@ -1,0 +1,282 @@
+"""Comprehensive integration tests for Gracenote2EPG Web Portal API."""
+
+from __future__ import annotations
+
+import gzip
+import json
+from pathlib import Path
+
+from app.profiles import profile_paths
+from app.runner import parse_run_stats
+
+SAMPLE_XMLTV = """<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="gracenote2epg">
+  <channel id="10101.gracenote2epg">
+    <display-name>5.1 KGTV</display-name>
+    <display-name>5.1</display-name>
+    <display-name>KGTV</display-name>
+    <icon src="https://tmsimg.fancybits.co/assets/s10101.png"/>
+  </channel>
+  <channel id="20202.gracenote2epg">
+    <display-name>10.1 CBS</display-name>
+    <display-name>10.1</display-name>
+    <display-name>KFMB</display-name>
+  </channel>
+  <programme start="20261202200000 +0000" stop="20261202210000 +0000" channel="10101.gracenote2epg">
+    <title>Evening News</title>
+    <sub-title>Local Headlines</sub-title>
+    <desc>Top stories from San Diego.</desc>
+    <category>News</category>
+    <episode-num system="onscreen">S01E05</episode-num>
+    <rating><value>TV-PG</value></rating>
+    <new/>
+  </programme>
+  <programme start="20261202210000 +0000" stop="20261202220000 +0000" channel="20202.gracenote2epg">
+    <title>Space Documentary</title>
+    <desc>Exploring distant galaxies.</desc>
+    <category>Documentary</category>
+  </programme>
+</tv>
+"""
+
+SAMPLE_GUIDE_BLOCK = {
+    "channels": [
+        {
+            "channelId": "10101",
+            "channelNo": "5.1",
+            "callSign": "KGTV",
+            "affiliateName": "ABC",
+            "thumbnail": "//tmsimg.fancybits.co/assets/s10101.png?w=55",
+            "events": [{"startTime": "2026-12-02T20:00Z"}],
+        },
+        {
+            "channelId": "20202",
+            "channelNo": "10.1",
+            "callSign": "KFMB",
+            "affiliateName": "CBS",
+            "thumbnail": "",
+            "events": [],
+        },
+    ]
+}
+
+
+def test_health_and_default_profile(client):
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ok"
+
+    r = client.get("/api/profiles")
+    assert r.status_code == 200
+    profiles = r.json()["profiles"]
+    assert len(profiles) == 1
+    assert profiles[0]["id"] == "default"
+    assert profiles[0]["xmltv_url"] == "/xmltv.xml"
+
+
+def test_profile_lifecycle_and_cloning(client):
+    # Update default zipcode first
+    cfg = client.get("/api/profiles/default/config").json()
+    cfg["settings"]["zipcode"] = "90210"
+    r = client.put(
+        "/api/profiles/default/config",
+        json={"settings": cfg["settings"], "image_sources": cfg["image_sources"]},
+    )
+    assert r.status_code == 200
+    assert r.json()["settings"]["zipcode"] == "90210"
+
+    # Clone into new profile
+    r = client.post(
+        "/api/profiles",
+        json={"id": "cable-hd", "name": "Cable HD", "description": "Secondary", "clone_from": "default"},
+    )
+    assert r.status_code == 201
+    assert r.json()["xmltv_url"] == "/xmltv/cable-hd.xml"
+
+    cloned_cfg = client.get("/api/profiles/cable-hd/config").json()
+    assert cloned_cfg["settings"]["zipcode"] == "90210"
+
+    # Cannot delete default
+    assert client.delete("/api/profiles/default").status_code == 400
+    # Can delete cloned profile
+    assert client.delete("/api/profiles/cable-hd").status_code == 200
+
+
+def test_config_validation_raw_xml_and_backups(client):
+    cfg = client.get("/api/profiles/default/config").json()
+    # Invalid days -> 400
+    bad = dict(cfg["settings"], days=99)
+    r = client.put(
+        "/api/profiles/default/config",
+        json={"settings": bad, "image_sources": cfg["image_sources"]},
+    )
+    assert r.status_code == 400
+
+    # Valid save creates backup
+    good = dict(cfg["settings"], zipcode="J3B1M4", days=10, redays=5)  # redays auto-bumped >= days
+    r = client.put(
+        "/api/profiles/default/config",
+        json={"settings": good, "image_sources": cfg["image_sources"]},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["settings"]["zipcode"] == "J3B1M4"
+    assert body["settings"]["redays"] == 10
+    assert len(body["backups"]) >= 1
+
+    # Restore backup reverts zipcode back to 92101
+    backup_name = body["backups"][0]["filename"]
+    restored = client.post(f"/api/profiles/default/config/backups/{backup_name}/restore")
+    assert restored.status_code == 200
+    assert restored.json()["settings"]["zipcode"] == "92101"
+
+    # Invalid raw XML rejected
+    bad_xml = client.put("/api/profiles/default/config/raw", json={"raw_xml": "<settings><broken"})
+    assert bad_xml.status_code == 400
+
+
+def test_lineup_detection_us_and_canada(client):
+    r_us = client.post("/api/tools/detect-lineup", json={"postal_code": "92101", "lineupid": "auto"})
+    assert r_us.status_code == 200
+    data_us = r_us.json()
+    assert data_us["country"] == "USA"
+    assert data_us["api_lineup_id"] == "USA-OTA92101-DEFAULT"
+
+    r_ca = client.post("/api/tools/detect-lineup", json={"postal_code": "J3B 1M4", "lineupid": "auto"})
+    assert r_ca.status_code == 200
+    data_ca = r_ca.json()
+    assert data_ca["country"] == "CAN"
+    assert data_ca["api_lineup_id"] == "CAN-OTAJ3B1M4-DEFAULT"
+
+    r_bad = client.post("/api/tools/detect-lineup", json={"postal_code": "INVALID"})
+    assert r_bad.status_code == 400
+
+
+def test_schedule_crud_and_cron_preview(client):
+    prev = client.get("/api/tools/cron-preview", params={"expr": "0 */6 * * *", "count": 4})
+    assert prev.status_code == 200
+    assert prev.json()["valid"] is True
+    assert len(prev.json()["next_runs"]) == 4
+
+    bad = client.put(
+        "/api/profiles/default/schedule",
+        json={"enabled": True, "cron_expr": "not a cron", "run_on_startup": False},
+    )
+    assert bad.status_code == 400
+
+    ok = client.put(
+        "/api/profiles/default/schedule",
+        json={
+            "enabled": True,
+            "cron_expr": "30 4 * * *",
+            "run_on_startup": True,
+            "log_level": "debug",
+            "refresh_override": "24",
+        },
+    )
+    assert ok.status_code == 200
+    assert ok.json()["enabled"] is True
+    assert len(ok.json()["next_runs"]) == 5
+
+
+def test_stations_epg_xmltv_cache_and_logs(client):
+    paths = profile_paths("default")
+    paths["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+    (paths["cache_dir"] / "xmltv.xml.20261201_030000").write_text(SAMPLE_XMLTV, encoding="utf-8")
+    with gzip.open(paths["guide_dir"] / "2026120218.json.gz", "wb") as f:
+        f.write(json.dumps(SAMPLE_GUIDE_BLOCK).encode("utf-8"))
+    (paths["series_dir"] / "SH001.json").write_text('{"title":"Test"}', encoding="utf-8")
+    paths["log_file"].write_text(
+        "2026/12/02 03:00:01 INFO     Session started\n2026/12/02 03:00:05 WARNING  Rate limit hit\n",
+        encoding="utf-8",
+    )
+
+    # Public XMLTV endpoints (.xml and .xml.gz)
+    xml_resp = client.get("/xmltv.xml")
+    assert xml_resp.status_code == 200
+    assert "Evening News" in xml_resp.text
+
+    gz_resp = client.get("/xmltv.xml.gz")
+    assert gz_resp.status_code == 200
+    assert "Evening News" in gzip.decompress(gz_resp.content).decode("utf-8")
+
+    # EPG Inspector
+    summary = client.get("/api/profiles/default/epg/summary").json()
+    assert summary["channels_count"] == 2
+    assert summary["programmes_count"] == 2
+
+    progs = client.get("/api/profiles/default/epg/programmes", params={"q": "galaxies"}).json()
+    assert progs["total"] == 1
+    assert progs["items"][0]["title"] == "Space Documentary"
+
+    # Station Picker discovery + slist save
+    st = client.get("/api/profiles/default/stations").json()
+    assert st["source"] == "guide_cache"
+    assert len(st["stations"]) == 2
+
+    filt = client.put("/api/profiles/default/stations/filter", json={"station_ids": ["10101"]}).json()
+    assert filt["slist"] == "10101"
+    assert filt["count"] == 1
+
+    # Cache overview + restore + clear
+    cache = client.get("/api/profiles/default/cache").json()
+    assert cache["guide"]["files"] == 1
+    assert cache["series"]["files"] == 1
+    assert cache["xmltv_backups"]["files"] == 1
+
+    rest = client.post("/api/profiles/default/cache/backups/xmltv.xml.20261201_030000/restore")
+    assert rest.status_code == 200
+
+    cleared = client.post("/api/profiles/default/cache/clear", json={"scope": "guide"}).json()
+    assert cleared["removed_files"] == 1
+    assert cleared["overview"]["guide"]["files"] == 0
+
+    # Logs listing & filtering
+    logs = client.get("/api/profiles/default/logs").json()
+    assert any(f["filename"] == "gracenote2epg.log" for f in logs["files"])
+
+    tail = client.get("/api/profiles/default/logs/tail", params={"level": "WARNING"}).json()
+    assert tail["returned_lines"] == 1
+    assert "Rate limit" in tail["lines"][0]
+
+
+def test_optional_auth_and_xmltv_api_key(auth_client):
+    # Unauthenticated API blocked
+    assert auth_client.get("/api/profiles").status_code == 401
+
+    # Write sample XMLTV
+    paths = profile_paths("default")
+    paths["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+
+    # XMLTV blocked without key
+    assert auth_client.get("/xmltv.xml").status_code == 401
+    # Allowed with ?key=
+    assert auth_client.get("/xmltv.xml?key=feedkey123").status_code == 200
+    # Allowed with X-API-Key header
+    assert auth_client.get("/xmltv.xml", headers={"X-API-Key": "feedkey123"}).status_code == 200
+
+    # Bad login rejected
+    assert auth_client.post("/api/auth/login", json={"username": "admin", "password": "wrong"}).status_code == 401
+    # Good login sets cookie and unlocks API
+    login = auth_client.post("/api/auth/login", json={"username": "admin", "password": "supersecret"})
+    assert login.status_code == 200
+    assert auth_client.get("/api/profiles").status_code == 200
+
+
+def test_parse_run_stats():
+    sample_log = """
+    INFO: gracenote2epg completed in 12.45 seconds
+    INFO: 42 Stations and 1850 Episodes written to xmltv.xml file
+    INFO: Final download statistics:
+    INFO:   Guide blocks: 16 downloaded, 40 cached, 0 failed
+    INFO:   Series details: 5 downloaded, 310 cached, 1 failed
+    INFO:   Network requests: 21 total, 2 rate-limited/blocked
+    """
+    st = parse_run_stats(sample_log)
+    assert st["stations_count"] == 42
+    assert st["episodes_count"] == 1850
+    assert st["guide_downloaded"] == 16
+    assert st["guide_cached"] == 40
+    assert st["series_cached"] == 310
+    assert st["network_requests"] == 21
+    assert st["rate_limited"] == 2
