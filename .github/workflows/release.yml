@@ -57,6 +57,13 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
+      - name: Resolve latest gracenote2epg commit SHA
+        id: upstream
+        run: |
+          REF="${{ github.event.inputs.gracenote2epg_ref || 'main' }}"
+          SHA=$(git ls-remote https://github.com/jsanderstechnologies/gracenote2epg.git "$REF" | awk '{print $1}' | head -n 1)
+          echo "sha=${SHA:-$REF}" >> "$GITHUB_OUTPUT"
+
       - name: Build and push multi-arch Docker image
         id: build
         uses: docker/build-push-action@v6
@@ -69,6 +76,7 @@ jobs:
           build-args: |
             GRACENOTE2EPG_REPO=https://github.com/jsanderstechnologies/gracenote2epg.git
             GRACENOTE2EPG_REF=${{ github.event.inputs.gracenote2epg_ref || 'main' }}
+            GRACENOTE2EPG_SHA=${{ steps.upstream.outputs.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

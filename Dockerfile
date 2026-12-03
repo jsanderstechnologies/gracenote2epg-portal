@@ -14,6 +14,7 @@ FROM python:3.12-slim AS runtime
 
 ARG GRACENOTE2EPG_REPO=https://github.com/jsanderstechnologies/gracenote2epg.git
 ARG GRACENOTE2EPG_REF=main
+ARG GRACENOTE2EPG_SHA=latest
 
 LABEL org.opencontainers.image.title="Gracenote2EPG Web Portal" \
       org.opencontainers.image.description="Dockerized web portal, cron scheduler, and HTTP XMLTV server for gracenote2epg" \
@@ -39,7 +40,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY backend/requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt \
+RUN echo "Installing gracenote2epg (${GRACENOTE2EPG_REF} @ ${GRACENOTE2EPG_SHA})" \
+    && pip install --no-cache-dir -r requirements.txt \
     && pip install --no-cache-dir "gracenote2epg[full] @ git+${GRACENOTE2EPG_REPO}@${GRACENOTE2EPG_REF}"
 
 COPY backend/app ./app
