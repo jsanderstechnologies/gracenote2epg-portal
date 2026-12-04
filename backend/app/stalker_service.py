@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 
+import httpx
 import requests
+from fastapi import HTTPException, Response
+from fastapi.responses import StreamingResponse
 
 from .database import get_db
+
+logger = logging.getLogger(__name__)
 
 MAC_HEX_RE = re.compile(r"^[0-9A-Fa-f]{12}$")
 CMD_PREFIX_RE = re.compile(
@@ -24,6 +30,7 @@ MAG_USER_AGENT = (
     "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 "
     "(KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
 )
+LAVF_USER_AGENT = "Lavf/53.32.100"
 MAG_VER = (
     "ImageDescription: 0.2.18-r14-pub-250; ImageDate: Fri Jan 15 15:20:44 EET 2016; "
     "PORTAL version: 5.1.0; API Version: JS API version: 328; "
@@ -68,9 +75,9 @@ def normalize_stalker_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     if stb_type not in ALLOWED_STB_TYPES:
         stb_type = "MAG250"
 
-    stream_mode = str(raw.get("stream_mode") or "redirect").strip().lower()
+    stream_mode = str(raw.get("stream_mode") or "proxy").strip().lower()
     if stream_mode not in ("redirect", "proxy"):
-        stream_mode = "redirect"
+        stream_mode = "proxy"
 
     timezone = str(raw.get("timezone") or "America/Chicago").strip() or "America/Chicago"
 
@@ -156,6 +163,59 @@ def strip_cmd_prefix(cmd: str) -> str:
     if m:
         return m.group(0).strip()
     return text
+
+
+def _is_playable_stream_url(url: str, portal_url: str = "") -> bool:
+    """Return True if url is a real HTTP(S) stream URL (not a localhost placeholder)."""
+    if not url or not url.startswith(("http://", "https://")):
+        return False
+    host = (urlparse(url).hostname or "").lower()
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
+        portal_host = (urlparse(portal_url).hostname or "").lower() if portal_url else ""
+        return portal_host in ("localhost", "127.0.0.1", "::1")
+    return True
+
+
+def _normalize_stream_url(raw_url: str, portal_url: str) -> str:
+    """Strip Stalker prefixes and resolve relative stream paths against portal origin."""
+    cleaned = strip_cmd_prefix(raw_url)
+    if not cleaned:
+        return ""
+    if cleaned.startswith(("http://", "https://")):
+        return cleaned
+    if cleaned.startswith("//"):
+        scheme = urlparse(portal_url).scheme or "http"
+        return f"{scheme}:{cleaned}"
+    if cleaned.startswith("/"):
+        parsed = urlparse(portal_url)
+        return f"{parsed.scheme}://{parsed.netloc}{cleaned}"
+    return cleaned
+
+
+def rewrite_hls_playlist(text: str, final_url: str) -> str:
+    """Rewrite relative segment/variant URIs inside an HLS .m3u8 playlist to absolute URLs."""
+    out_lines: List[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            out_lines.append(line)
+            continue
+        if stripped.startswith("#"):
+            # Rewrite URI="..." attributes inside #EXT-X-KEY / #EXT-X-MEDIA / #EXT-X-MAP
+            def _repl_uri(match: re.Match[str]) -> str:
+                rel = match.group(1)
+                if rel.startswith(("http://", "https://")):
+                    return match.group(0)
+                return f'URI="{urljoin(final_url, rel)}"'
+
+            out_lines.append(re.sub(r'URI="([^"]+)"', _repl_uri, line))
+        elif stripped.startswith(("http://", "https://")):
+            out_lines.append(stripped)
+        else:
+            out_lines.append(urljoin(final_url, stripped))
+    return "\n".join(out_lines) + "\n"
 
 
 def build_stalker_stream_uri(
@@ -624,26 +684,44 @@ class StalkerClient:
 
     def create_link(self, cmd: str) -> str:
         """Call itv/create_link to obtain a fresh playable stream URL."""
-        data = self._request_json(
-            self.endpoint,
-            {
-                "type": "itv",
-                "action": "create_link",
-                "cmd": cmd,
-                "series": "",
-                "forced_storage": "undefined",
-                "disable_ad": "0",
-                "download": "0",
-            },
-        )
-        js = data.get("js")
-        if isinstance(js, dict):
-            raw_url = str(js.get("cmd") or "").strip()
-            if raw_url:
-                return strip_cmd_prefix(raw_url)
-        elif isinstance(js, str) and js.strip():
-            return strip_cmd_prefix(js)
-        return ""
+        stripped_cmd = strip_cmd_prefix(cmd)
+        attempts: List[Tuple[str, str]] = [
+            (cmd, "undefined"),
+            (cmd, ""),
+        ]
+        if stripped_cmd and stripped_cmd != cmd:
+            attempts.append((stripped_cmd, ""))
+
+        last_candidate = ""
+        for cmd_arg, forced_storage in attempts:
+            try:
+                data = self._request_json(
+                    self.endpoint,
+                    {
+                        "type": "itv",
+                        "action": "create_link",
+                        "cmd": cmd_arg,
+                        "series": "",
+                        "forced_storage": forced_storage,
+                        "disable_ad": "0",
+                        "download": "0",
+                    },
+                )
+            except Exception:
+                continue
+            js = data.get("js")
+            raw_url = ""
+            if isinstance(js, dict):
+                raw_url = str(js.get("cmd") or "").strip()
+            elif isinstance(js, str) and js.strip():
+                raw_url = js.strip()
+            if not raw_url:
+                continue
+            normalized = _normalize_stream_url(raw_url, self.config["portal_url"])
+            if _is_playable_stream_url(normalized, self.config["portal_url"]):
+                return normalized
+            last_candidate = normalized
+        return last_candidate
 
     def test_connection(self) -> Dict[str, Any]:
         """Verify handshake, optional credentials, profile, and genres without saving."""
@@ -697,15 +775,20 @@ def resolve_stalker_stream_url(channel: Dict[str, Any]) -> Tuple[str, Dict[str, 
     cfg = source.get("source_config") or {}
     client = StalkerClient(cfg, timeout=15)
     stream_mode = client.config["stream_mode"]
-    mag_headers = {
-        "User-Agent": MAG_USER_AGENT,
-        "X-User-Agent": f"Model: {client.config['stb_type']}; Link: WiFi",
-        "Referer": client.config["portal_url"],
-    }
+    portal_url = client.config["portal_url"]
 
-    # If portal marks channel as static direct HTTP URL and not temporary, try create_link
-    # first when possible, or fall back cleanly to stripped cmd.
-    direct_fallback = strip_cmd_prefix(cmd)
+    def _stream_headers() -> Dict[str, str]:
+        hdrs = client.build_headers(include_auth=False)
+        return {
+            "User-Agent": hdrs["User-Agent"],
+            "X-User-Agent": hdrs["X-User-Agent"],
+            "Cookie": hdrs["Cookie"],
+            "Referer": hdrs["Referer"],
+            "Accept": "*/*",
+        }
+
+    # Direct fallback only if cmd itself is a real non-localhost HTTP(S) URL
+    direct_fallback = _normalize_stream_url(cmd, portal_url)
 
     # Check cached session (endpoint, token, PHP cookies, auth quirks)
     now = time.monotonic()
@@ -737,9 +820,9 @@ def resolve_stalker_stream_url(channel: Dict[str, Any]) -> Tuple[str, Dict[str, 
                     }
 
             resolved = client.create_link(cmd)
-            if resolved and resolved.startswith(("http://", "https://")):
-                return resolved, mag_headers, stream_mode
-            # If cached token yielded empty link, retry once with fresh handshake
+            if _is_playable_stream_url(resolved, portal_url):
+                return resolved, _stream_headers(), stream_mode
+            # If cached token yielded empty/localhost link, retry once with fresh handshake
             if attempt == 0 and cached_session:
                 invalidate_stalker_token(source_id)
                 continue
@@ -748,10 +831,204 @@ def resolve_stalker_stream_url(channel: Dict[str, Any]) -> Tuple[str, Dict[str, 
             if attempt == 0 and cached_session:
                 invalidate_stalker_token(source_id)
                 continue
-            if not use_tmp and direct_fallback.startswith(("http://", "https://")):
-                return direct_fallback, mag_headers, stream_mode
+            if not use_tmp and _is_playable_stream_url(direct_fallback, portal_url):
+                return direct_fallback, _stream_headers(), stream_mode
             raise
 
-    if direct_fallback.startswith(("http://", "https://")):
-        return direct_fallback, mag_headers, stream_mode
-    raise StalkerError("Stalker portal did not return a playable stream URL for this channel.")
+    if _is_playable_stream_url(direct_fallback, portal_url):
+        return direct_fallback, _stream_headers(), stream_mode
+    raise StalkerError(
+        "Stalker portal did not return a playable stream URL for this channel "
+        f"(cmd={cmd[:80]})."
+    )
+
+
+def probe_channel_stream(channel: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolve and probe a channel's live stream (reads up to 4 KB) to diagnose VLC playback."""
+    stream_url = (channel.get("stream_url") or "").strip()
+    parsed = parse_stalker_stream_uri(stream_url)
+    raw_cmd = parsed["cmd"] if parsed else ""
+    stream_mode = "redirect"
+
+    if parsed:
+        try:
+            resolved_url, mag_headers, stream_mode = resolve_stalker_stream_url(channel)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "is_stalker": True,
+                "raw_cmd": raw_cmd,
+                "resolved_url": "",
+                "stream_mode": stream_mode,
+                "http_status": None,
+                "content_type": "",
+                "bytes_read": 0,
+                "used_user_agent": "",
+                "error": str(exc),
+            }
+        header_variants = [
+            ("MAG200", mag_headers),
+            (
+                "Lavf",
+                {
+                    "User-Agent": LAVF_USER_AGENT,
+                    "Cookie": mag_headers.get("Cookie", ""),
+                    "Referer": mag_headers.get("Referer", ""),
+                    "Accept": "*/*",
+                },
+            ),
+        ]
+    else:
+        resolved_url = stream_url
+        header_variants = [("Default", {"User-Agent": LAVF_USER_AGENT, "Accept": "*/*"})]
+
+    last_status = None
+    last_ct = ""
+    last_err = ""
+    last_ua = ""
+
+    for ua_label, hdrs in header_variants:
+        last_ua = ua_label
+        try:
+            with requests.get(
+                resolved_url,
+                headers={k: v for k, v in hdrs.items() if v},
+                stream=True,
+                timeout=12,
+                allow_redirects=True,
+            ) as resp:
+                last_status = resp.status_code
+                last_ct = resp.headers.get("content-type", "")
+                if resp.status_code < 400:
+                    sample = b""
+                    for chunk in resp.iter_content(chunk_size=4096):
+                        if chunk:
+                            sample = chunk
+                            break
+                    return {
+                        "ok": True,
+                        "is_stalker": bool(parsed),
+                        "raw_cmd": raw_cmd,
+                        "resolved_url": resolved_url,
+                        "stream_mode": stream_mode,
+                        "http_status": resp.status_code,
+                        "content_type": last_ct,
+                        "bytes_read": len(sample),
+                        "used_user_agent": ua_label,
+                        "error": "",
+                    }
+                last_err = f"Upstream returned HTTP {resp.status_code} ({last_ct or 'no content-type'})"
+        except Exception as exc:
+            last_err = str(exc)
+
+    return {
+        "ok": False,
+        "is_stalker": bool(parsed),
+        "raw_cmd": raw_cmd,
+        "resolved_url": resolved_url,
+        "stream_mode": stream_mode,
+        "http_status": last_status,
+        "content_type": last_ct,
+        "bytes_read": 0,
+        "used_user_agent": last_ua,
+        "error": last_err or "Stream probe failed",
+    }
+
+
+async def proxy_live_stream(
+    target_url: str,
+    headers: Dict[str, str],
+    try_lavf_fallback: bool = True,
+) -> Response:
+    """Proxy a live MPEG-TS or HLS stream with MAG->Lavf User-Agent fallback and HLS URL rewriting."""
+    clean_primary = {k: v for k, v in headers.items() if v}
+    header_attempts: List[Dict[str, str]] = [clean_primary]
+    if try_lavf_fallback and clean_primary.get("User-Agent") != LAVF_USER_AGENT:
+        lavf_hdrs = {
+            "User-Agent": LAVF_USER_AGENT,
+            "Accept": "*/*",
+        }
+        if clean_primary.get("Cookie"):
+            lavf_hdrs["Cookie"] = clean_primary["Cookie"]
+        if clean_primary.get("Referer"):
+            lavf_hdrs["Referer"] = clean_primary["Referer"]
+        header_attempts.append(lavf_hdrs)
+
+    client: Optional[httpx.AsyncClient] = None
+    upstream: Optional[httpx.Response] = None
+    last_error = ""
+
+    for hdrs in header_attempts:
+        client = httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, read=None),
+        )
+        req = client.build_request("GET", target_url, headers=hdrs)
+        try:
+            upstream = await client.send(req, stream=True)
+        except Exception as exc:
+            last_error = str(exc)
+            await client.aclose()
+            client = None
+            upstream = None
+            continue
+
+        if upstream.status_code < 400:
+            break
+
+        last_error = f"Upstream returned HTTP {upstream.status_code}"
+        logger.warning(
+            "Stalker/M3U proxy upstream HTTP %s for %s (UA=%s)",
+            upstream.status_code,
+            target_url.split("?")[0],
+            hdrs.get("User-Agent", ""),
+        )
+        await upstream.aclose()
+        await client.aclose()
+        upstream = None
+        client = None
+
+    if upstream is None or client is None:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Upstream stream error: {last_error or 'connection failed'}",
+        )
+
+    ct = upstream.headers.get("content-type", "") or "video/mp2t"
+    final_url = str(upstream.url)
+    is_hls = (
+        "mpegurl" in ct.lower()
+        or urlparse(final_url).path.lower().endswith(".m3u8")
+    )
+
+    if is_hls:
+        try:
+            body_bytes = await upstream.aread()
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+        rewritten = rewrite_hls_playlist(
+            body_bytes.decode("utf-8", errors="replace"), final_url
+        )
+        return Response(
+            content=rewritten,
+            media_type="application/vnd.apple.mpegurl; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def stream_gen():
+        try:
+            async for chunk in upstream.aiter_bytes(chunk_size=65536):
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        stream_gen(),
+        media_type=ct,
+        headers={
+            "Cache-Control": "no-store",
+            "Accept-Ranges": "none",
+        },
+    )

@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from ..auth import require_auth
 from ..database import get_db
 from ..m3u_service import generate_combined_m3u, generate_combined_xmltv
-from ..stalker_service import StalkerError, resolve_stalker_stream_url
+from ..stalker_service import StalkerError, proxy_live_stream, resolve_stalker_stream_url
 from ..xtream_service import (
     build_auth_response,
     extract_proxy_headers,
@@ -184,7 +184,7 @@ def xtream_get_m3u(
     )
 
 
-async def _serve_live_stream(username: str, password: str, stream_spec: str):
+async def _serve_live_stream(request: Request, username: str, password: str, stream_spec: str):
     ok, cfg = verify_xtream_credentials(username, password)
     if not ok:
         raise HTTPException(status_code=401, detail="Invalid Xtream credentials")
@@ -197,6 +197,13 @@ async def _serve_live_stream(username: str, password: str, stream_spec: str):
     ch = get_db().get_m3u_channel(stream_id)
     if not ch or not ch["enabled"] or not ch["source_enabled"]:
         raise HTTPException(status_code=404, detail="Channel not found or disabled")
+
+    if request.method == "HEAD":
+        return Response(
+            status_code=200,
+            media_type="video/mp2t",
+            headers={"Cache-Control": "no-store", "Accept-Ranges": "none"},
+        )
 
     target_url = ch["stream_url"]
     req_headers = extract_proxy_headers(ch.get("extra_lines") or [])
@@ -220,36 +227,17 @@ async def _serve_live_stream(username: str, password: str, stream_spec: str):
     if not use_proxy:
         return RedirectResponse(url=target_url, status_code=302)
 
-    # Proxy mode: relay stream bytes through the portal with any M3U/MAG custom headers
-    client = httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(15.0, read=None))
-    req = client.build_request("GET", target_url, headers=req_headers)
-    try:
-        upstream = await client.send(req, stream=True)
-    except Exception as exc:
-        await client.aclose()
-        raise HTTPException(status_code=502, detail=f"Upstream stream error: {exc}") from exc
-
-    media_type = upstream.headers.get("content-type", "video/mp2t")
-
-    async def stream_gen():
-        try:
-            async for chunk in upstream.aiter_bytes(chunk_size=65536):
-                yield chunk
-        finally:
-            await upstream.aclose()
-            await client.aclose()
-
-    return StreamingResponse(stream_gen(), media_type=media_type)
+    return await proxy_live_stream(target_url, req_headers, try_lavf_fallback=True)
 
 
-@xtream_router.get("/live/{username}/{password}/{stream_spec}")
-async def xtream_live_stream(username: str, password: str, stream_spec: str):
-    return await _serve_live_stream(username, password, stream_spec)
+@xtream_router.api_route("/live/{username}/{password}/{stream_spec}", methods=["GET", "HEAD"])
+async def xtream_live_stream(request: Request, username: str, password: str, stream_spec: str):
+    return await _serve_live_stream(request, username, password, stream_spec)
 
 
-@xtream_router.get("/{username}/{password}/{stream_spec}")
-async def xtream_compact_stream(username: str, password: str, stream_spec: str):
+@xtream_router.api_route("/{username}/{password}/{stream_spec}", methods=["GET", "HEAD"])
+async def xtream_compact_stream(request: Request, username: str, password: str, stream_spec: str):
     # Only handle numeric stream IDs (e.g. /user/pass/42 or /user/pass/42.ts)
     if not STREAM_SPEC_RE.match(stream_spec):
         raise HTTPException(status_code=404, detail="Not found")
-    return await _serve_live_stream(username, password, stream_spec)
+    return await _serve_live_stream(request, username, password, stream_spec)

@@ -30,6 +30,8 @@ from ..stalker_service import (
     StalkerError,
     invalidate_stalker_token,
     normalize_stalker_config,
+    probe_channel_stream,
+    proxy_live_stream,
     resolve_stalker_stream_url,
 )
 
@@ -64,7 +66,7 @@ class StalkerTestRequest(BaseModel):
     signature: str = ""
     stb_type: str = "MAG250"
     timezone: str = "America/Chicago"
-    stream_mode: str = "redirect"
+    stream_mode: str = "proxy"
 
 
 class StalkerSourceRequest(StalkerTestRequest):
@@ -357,6 +359,14 @@ def update_channel(channel_id: int, payload: M3uChannelUpdateRequest):
     return {"channel": updated, "summary": get_combined_summary()}
 
 
+@api_router.post("/channels/{channel_id}/test-stream")
+async def test_channel_stream(channel_id: int):
+    ch = get_db().get_m3u_channel(channel_id)
+    if not ch:
+        raise HTTPException(status_code=404, detail=f"Channel {channel_id} not found")
+    return await run_in_threadpool(probe_channel_stream, ch)
+
+
 @api_router.post("/channels/bulk")
 def bulk_update_channels(payload: M3uBulkUpdateRequest):
     updates: Dict[str, Any] = {}
@@ -416,8 +426,17 @@ def epg_catalog():
 # ----- Public Combined M3U & Combined XMLTV Feeds -----
 
 
+def _build_base_url(request: Request) -> str:
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+    forwarded_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    if forwarded_host:
+        scheme = forwarded_proto or request.url.scheme or "http"
+        return f"{scheme}://{forwarded_host}".rstrip("/")
+    return str(request.base_url).rstrip("/")
+
+
 def _build_epg_url(request: Request) -> str:
-    base = str(request.base_url).rstrip("/")
+    base = _build_base_url(request)
     key = request.query_params.get("key")
     suffix = f"?key={key}" if key else ""
     return f"{base}/xmltv/combined.xml{suffix}"
@@ -426,7 +445,7 @@ def _build_epg_url(request: Request) -> str:
 @feed_router.get("/playlist.m3u", dependencies=[Depends(require_xmltv_access)])
 @feed_router.get("/m3u/combined.m3u", dependencies=[Depends(require_xmltv_access)])
 def serve_combined_m3u(request: Request):
-    base = str(request.base_url).rstrip("/")
+    base = _build_base_url(request)
     api_key = request.query_params.get("key") or ""
     m3u_text = generate_combined_m3u(
         epg_url=_build_epg_url(request),
@@ -443,8 +462,16 @@ def serve_combined_m3u(request: Request):
     )
 
 
-@feed_router.get("/stalker/play/{stream_spec}", dependencies=[Depends(require_xmltv_access)])
-async def serve_stalker_stream(stream_spec: str, mode: Optional[str] = Query(default=None)):
+@feed_router.api_route(
+    "/stalker/play/{stream_spec}",
+    methods=["GET", "HEAD"],
+    dependencies=[Depends(require_xmltv_access)],
+)
+async def serve_stalker_stream(
+    request: Request,
+    stream_spec: str,
+    mode: Optional[str] = Query(default=None),
+):
     """Resolve a fresh Stalker/Ministra stream link via create_link and redirect or proxy it."""
     m = STREAM_SPEC_RE.match(stream_spec)
     if not m:
@@ -455,6 +482,14 @@ async def serve_stalker_stream(stream_spec: str, mode: Optional[str] = Query(def
     if not ch or not ch["enabled"] or not ch["source_enabled"]:
         raise HTTPException(status_code=404, detail="Channel not found or disabled")
 
+    # VLC/FFmpeg often send HEAD to probe before GET; answer immediately without burning a one-time play_token
+    if request.method == "HEAD":
+        return Response(
+            status_code=200,
+            media_type="video/mp2t",
+            headers={"Cache-Control": "no-store", "Accept-Ranges": "none"},
+        )
+
     try:
         target_url, mag_headers, stalker_mode = await run_in_threadpool(resolve_stalker_stream_url, ch)
     except StalkerError as exc:
@@ -462,29 +497,11 @@ async def serve_stalker_stream(stream_spec: str, mode: Optional[str] = Query(def
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Failed to resolve Stalker stream: {exc}") from exc
 
-    effective_mode = (mode or stalker_mode or "redirect").strip().lower()
+    effective_mode = (mode or stalker_mode or "proxy").strip().lower()
     if effective_mode != "proxy":
         return RedirectResponse(url=target_url, status_code=302)
 
-    client = httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(15.0, read=None))
-    req = client.build_request("GET", target_url, headers=mag_headers)
-    try:
-        upstream = await client.send(req, stream=True)
-    except Exception as exc:
-        await client.aclose()
-        raise HTTPException(status_code=502, detail=f"Upstream Stalker stream error: {exc}") from exc
-
-    media_type = upstream.headers.get("content-type", "video/mp2t")
-
-    async def stream_gen():
-        try:
-            async for chunk in upstream.aiter_bytes(chunk_size=65536):
-                yield chunk
-        finally:
-            await upstream.aclose()
-            await client.aclose()
-
-    return StreamingResponse(stream_gen(), media_type=media_type)
+    return await proxy_live_stream(target_url, mag_headers, try_lavf_fallback=True)
 
 
 @feed_router.get("/xmltv/combined.xml", dependencies=[Depends(require_xmltv_access)])

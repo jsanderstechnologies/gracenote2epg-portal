@@ -357,6 +357,19 @@ export interface M3uOutputConfig {
   auto_match_on_import: boolean;
 }
 
+export interface ChannelStreamProbeResult {
+  ok: boolean;
+  is_stalker: boolean;
+  raw_cmd: string;
+  resolved_url: string;
+  stream_mode: string;
+  http_status: number | null;
+  content_type: string;
+  bytes_read: number;
+  used_user_agent: string;
+  error: string;
+}
+
 export interface M3uGroupItem {
   group: string;
   total_count: number;

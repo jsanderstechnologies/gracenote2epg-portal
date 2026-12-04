@@ -26,6 +26,7 @@ import {
   Tv,
   PlugZap,
   FolderKanban,
+  Play,
 } from 'lucide-react';
 import { api, copyToClipboard, formatDateTime } from '../api/client';
 import { XtreamCard } from '../components/XtreamCard';
@@ -133,7 +134,7 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
   const [stalkerTimezone, setStalkerTimezone] = useState(
     () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Chicago'
   );
-  const [stalkerStreamMode, setStalkerStreamMode] = useState<'redirect' | 'proxy'>('redirect');
+  const [stalkerStreamMode, setStalkerStreamMode] = useState<'redirect' | 'proxy'>('proxy');
   const [stalkerSn, setStalkerSn] = useState('');
   const [stalkerDevId, setStalkerDevId] = useState('');
   const [stalkerDevId2, setStalkerDevId2] = useState('');
@@ -165,6 +166,9 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
   const [mappingTarget, setMappingTarget] = useState<M3uChannel | null>(null);
   const [pickerProfileId, setPickerProfileId] = useState('');
   const [pickerQuery, setPickerQuery] = useState('');
+
+  // Channel stream probe state
+  const [testingChannelId, setTestingChannelId] = useState<number | null>(null);
 
   // Channel Edit Modal (custom chno / name / group / logo)
   const [editingChannel, setEditingChannel] = useState<M3uChannel | null>(null);
@@ -306,7 +310,7 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
     setStalkerPass('');
     setStalkerStbType('MAG250');
     setStalkerTimezone(Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Chicago');
-    setStalkerStreamMode('redirect');
+    setStalkerStreamMode('proxy');
     setStalkerSn('');
     setStalkerDevId('');
     setStalkerDevId2('');
@@ -335,7 +339,7 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
     setStalkerPass(cfg.password || '');
     setStalkerStbType(cfg.stb_type || 'MAG250');
     setStalkerTimezone(cfg.timezone || 'America/Chicago');
-    setStalkerStreamMode(cfg.stream_mode === 'proxy' ? 'proxy' : 'redirect');
+    setStalkerStreamMode(cfg.stream_mode === 'redirect' ? 'redirect' : 'proxy');
     setStalkerSn(cfg.serial_number || '');
     setStalkerDevId(cfg.device_id || '');
     setStalkerDevId2(cfg.device_id2 || '');
@@ -562,6 +566,32 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
       setSummary(res.summary);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Update failed');
+    }
+  };
+
+  const handleTestChannelStream = async (ch: M3uChannel) => {
+    setTestingChannelId(ch.id);
+    try {
+      const res = await api.testChannelStream(ch.id);
+      if (res.ok) {
+        const modeHint =
+          res.is_stalker && res.stream_mode !== 'proxy'
+            ? ' — tip: switch Stalker Creds to Proxy mode if VLC blocks direct redirects'
+            : '';
+        notify(
+          'success',
+          `Stream OK for "${ch.custom_name || ch.name}" (HTTP ${res.http_status}, ${res.content_type || 'video'}, ${res.bytes_read} B via ${res.used_user_agent}${modeHint})`
+        );
+      } else {
+        notify(
+          'error',
+          `Stream failed for "${ch.custom_name || ch.name}": ${res.error}${res.resolved_url ? ` (${res.resolved_url.slice(0, 90)})` : ''}`
+        );
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Stream test failed');
+    } finally {
+      setTestingChannelId(null);
     }
   };
 
@@ -1526,14 +1556,30 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                         )}
                       </td>
                       <td className="px-4 py-2.5 text-right">
-                        <button
-                          type="button"
-                          onClick={() => openChannelEditor(ch)}
-                          className="inline-flex items-center gap-1 rounded-lg bg-slate-800 hover:bg-slate-700 px-2 py-1 text-slate-200 cursor-pointer"
-                          title="Edit channel number, name, group, or logo"
-                        >
-                          <Edit3 className="w-3 h-3" /> Edit
-                        </button>
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={testingChannelId === ch.id}
+                            onClick={() => handleTestChannelStream(ch)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 px-2 py-1 text-emerald-300 cursor-pointer"
+                            title="Test live stream resolution & playback headers"
+                          >
+                            {testingChannelId === ch.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Play className="w-3 h-3" />
+                            )}
+                            Test
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openChannelEditor(ch)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-slate-800 hover:bg-slate-700 px-2 py-1 text-slate-200 cursor-pointer"
+                            title="Edit channel number, name, group, or logo"
+                          >
+                            <Edit3 className="w-3 h-3" /> Edit
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -1725,12 +1771,12 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                       <select
                         value={stalkerStreamMode}
                         onChange={(e) =>
-                          setStalkerStreamMode(e.target.value === 'proxy' ? 'proxy' : 'redirect')
+                          setStalkerStreamMode(e.target.value === 'redirect' ? 'redirect' : 'proxy')
                         }
                         className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-violet-500 focus:outline-none"
                       >
-                        <option value="redirect">Redirect (302) — fresh token per play</option>
-                        <option value="proxy">Proxy — relay with MAG STB headers</option>
+                        <option value="proxy">Proxy — relay with MAG/Lavf headers (Recommended for VLC)</option>
+                        <option value="redirect">Redirect (302) — player connects directly</option>
                       </select>
                     </div>
                   </div>

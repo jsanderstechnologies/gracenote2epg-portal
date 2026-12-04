@@ -1140,6 +1140,7 @@ def test_stalker_empty_profile_phpsessid_and_query_token_fallback(client, monkey
             "mac": "00:1A:79:99:88:77",
             "username": "u",
             "password": "p",
+            "stream_mode": "redirect",
         },
     )
     assert res.status_code == 201
@@ -1281,6 +1282,119 @@ http://iptv.local/espn.ts
     assert am2.json()["total_scanned"] == 1
     assert am2.json()["matched"] == 1
     assert ",ESPN" in client.get("/playlist.m3u").text
+
+
+def test_stalker_head_proxy_lavf_fallback_hls_rewrite_and_probe(client, monkeypatch):
+    """Verify HEAD probing, localhost placeholder rejection, HLS URI rewriting, and MAG->Lavf stream probe."""
+    from app.stalker_service import _is_playable_stream_url, rewrite_hls_playlist
+
+    assert not _is_playable_stream_url("http://localhost/ch/501", "http://portal.example.com/c/")
+    assert _is_playable_stream_url("http://cdn.example.com/live/501.ts", "http://portal.example.com/c/")
+
+    rewritten = rewrite_hls_playlist(
+        '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="keys/k1.key"\nseg_001.ts\n/abs/seg_002.ts\n',
+        "http://cdn.example.com/hls/ch1/index.m3u8",
+    )
+    assert 'URI="http://cdn.example.com/hls/ch1/keys/k1.key"' in rewritten
+    assert "http://cdn.example.com/hls/ch1/seg_001.ts" in rewritten
+    assert "http://cdn.example.com/abs/seg_002.ts" in rewritten
+
+    profile_paths("default")["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+
+    class FakeResp:
+        def __init__(self, payload: dict):
+            self.text = json.dumps(payload)
+            self.status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+    def fake_stalker_get(self, url, params=None, headers=None, timeout=None, allow_redirects=True):
+        action = (params or {}).get("action")
+        if action == "handshake":
+            return FakeResp({"js": {"token": "TOK_PLAY"}})
+        if action == "get_profile":
+            return FakeResp({"js": {"id": "1"}})
+        if action == "get_genres":
+            return FakeResp({"js": [{"id": "1", "title": "Locals"}]})
+        if action == "get_all_channels":
+            return FakeResp(
+                {
+                    "js": {
+                        "data": [
+                            {
+                                "id": "10",
+                                "name": "KGTV",
+                                "number": "5.1",
+                                "tv_genre_id": "1",
+                                "cmd": "ffrt http://localhost/ch/10",
+                            }
+                        ]
+                    }
+                }
+            )
+        if action == "create_link":
+            # Simulate portal rejecting forced_storage='undefined' and working on forced_storage=''
+            if (params or {}).get("forced_storage") == "undefined":
+                return FakeResp({"js": {"cmd": "ffrt http://localhost/ch/10"}})
+            return FakeResp({"js": {"cmd": "ffmpeg http://cdn.provider.local/live/10.ts?tk=abc"}})
+        return FakeResp({"js": {}})
+
+    monkeypatch.setattr("requests.Session.get", fake_stalker_get)
+
+    add = client.post(
+        "/api/m3u/sources/stalker",
+        json={
+            "id": "vlc-stalker",
+            "name": "VLC Stalker",
+            "portal_url": "http://portal.provider.local/c/",
+            "mac": "00:1A:79:44:55:66",
+        },
+    )
+    assert add.status_code == 201
+    # Default stream_mode for Stalker is now 'proxy' for best VLC compatibility
+    assert add.json()["source"]["source_config"]["stream_mode"] == "proxy"
+
+    ch_id = client.get("/api/m3u/channels?source_id=vlc-stalker").json()["channels"][0]["id"]
+
+    # HEAD request succeeds (200) for VLC probing without 405
+    head_resp = client.head(f"/stalker/play/{ch_id}.ts")
+    assert head_resp.status_code == 200
+    assert "video/mp2t" in head_resp.headers["content-type"]
+
+    # Probe endpoint falls back from MAG200 (403) -> Lavf (200) and reports bytes read
+    class FakeProbeResp:
+        def __init__(self, status_code: int, body: bytes = b""):
+            self.status_code = status_code
+            self.headers = {"content-type": "video/mp2t" if status_code == 200 else "text/html"}
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def iter_content(self, chunk_size=4096):
+            yield self._body
+
+    def fake_probe_get(url, headers=None, stream=True, timeout=12, allow_redirects=True):
+        ua = (headers or {}).get("User-Agent", "")
+        if "MAG200" in ua:
+            return FakeProbeResp(403)
+        assert "Lavf" in ua
+        return FakeProbeResp(200, b"\x47" * 188)
+
+    monkeypatch.setattr("app.stalker_service.requests.get", fake_probe_get)
+
+    probe = client.post(f"/api/m3u/channels/{ch_id}/test-stream")
+    assert probe.status_code == 200
+    pdata = probe.json()
+    assert pdata["ok"] is True
+    assert pdata["resolved_url"] == "http://cdn.provider.local/live/10.ts?tk=abc"
+    assert pdata["used_user_agent"] == "Lavf"
+    assert pdata["bytes_read"] == 188
+
 
 
 

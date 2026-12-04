@@ -4,6 +4,7 @@ import type {
   BackupPreviewResponse,
   BackupRestoreResponse,
   CacheOverview,
+  ChannelStreamProbeResult,
   EpgCatalogProfile,
   EpgChannel,
   EpgProgramme,
@@ -433,6 +434,10 @@ export const api = {
       `/api/m3u/channels/${channelId}`,
       { method: 'PUT', body: JSON.stringify(payload) }
     ),
+  testChannelStream: (channelId: number) =>
+    request<ChannelStreamProbeResult>(`/api/m3u/channels/${channelId}/test-stream`, {
+      method: 'POST',
+    }),
   bulkUpdateM3uChannels: (payload: {
     channel_ids: number[];
     enabled?: boolean;
