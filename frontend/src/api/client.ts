@@ -22,6 +22,7 @@ import type {
   ScheduleInfo,
   StationDiscoveryResponse,
   TvhTestResult,
+  XtreamConfig,
 } from '../types';
 
 export class ApiError extends Error {
@@ -416,6 +417,16 @@ export const api = {
       summary: M3uCombinedSummary;
     }>('/api/m3u/auto-match', { method: 'POST', body: JSON.stringify(payload) }),
   getEpgCatalog: () => request<{ profiles: EpgCatalogProfile[] }>('/api/m3u/epg-catalog'),
+
+  // Xtream Codes config
+  getXtreamConfig: () => request<XtreamConfig>('/api/xtream/config'),
+  saveXtreamConfig: (payload: XtreamConfig) =>
+    request<XtreamConfig>('/api/xtream/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  regenerateXtreamPassword: () =>
+    request<XtreamConfig>('/api/xtream/regenerate-password', { method: 'POST' }),
 };
 
 export async function copyToClipboard(text: string): Promise<boolean> {

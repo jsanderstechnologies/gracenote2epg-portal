@@ -559,3 +559,114 @@ def test_m3u_multi_profile_mapping_and_combined_outputs(client):
     assert rest.status_code == 200
     assert rest.json()["m3u_sources_restored"] == 2
     assert 'tvg-id="directv.30303.gracenote2epg"' in client.get("/playlist.m3u").text
+
+
+def test_xtream_codes_api_end_to_end(client):
+    import base64
+
+    # Prepare two EPG profiles + M3U channels mapped across both
+    assert client.post("/api/profiles", json={"id": "directv", "name": "DirecTV"}).status_code == 201
+    profile_paths("default")["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+    profile_paths("directv")["xmltv_file"].write_text(SAMPLE_XMLTV_SECOND, encoding="utf-8")
+    assert client.post(
+        "/api/m3u/sources/paste",
+        json={"id": "ota", "name": "OTA", "content": SAMPLE_M3U_ONE},
+    ).status_code == 201
+    assert client.post(
+        "/api/m3u/sources/paste",
+        json={"id": "sports", "name": "Sports", "content": SAMPLE_M3U_TWO},
+    ).status_code == 201
+    assert client.post(
+        "/api/m3u/auto-match",
+        json={"profile_ids": ["default", "directv"], "match_by_number": True},
+    ).status_code == 200
+
+    # Configure known Xtream credentials
+    cfg = client.put(
+        "/api/xtream/config",
+        json={"enabled": True, "username": "tivimate", "password": "secret99", "stream_mode": "redirect"},
+    )
+    assert cfg.status_code == 200
+    assert cfg.json()["username"] == "tivimate"
+
+    # Bad login returns auth: 0
+    bad = client.get("/player_api.php", params={"username": "tivimate", "password": "wrong"})
+    assert bad.status_code == 200
+    assert bad.json()["user_info"]["auth"] == 0
+
+    # Valid login (GET & POST)
+    auth = client.post("/player_api.php", data={"username": "tivimate", "password": "secret99"})
+    assert auth.status_code == 200
+    assert auth.json()["user_info"]["auth"] == 1
+    assert auth.json()["user_info"]["status"] == "Active"
+
+    # Categories & live streams
+    cats = client.get(
+        "/player_api.php",
+        params={"username": "tivimate", "password": "secret99", "action": "get_live_categories"},
+    ).json()
+    cat_names = [c["category_name"] for c in cats]
+    assert "Locals" in cat_names
+    assert "Sports" in cat_names
+
+    streams = client.get(
+        "/player_api.php",
+        params={"username": "tivimate", "password": "secret99", "action": "get_live_streams"},
+    ).json()
+    espn = next(s for s in streams if s["name"] == "ESPN HD")
+    assert espn["epg_channel_id"] == "directv.30303.gracenote2epg"
+    assert espn["stream_icon"] == "https://tmsimg.fancybits.co/assets/s30303.png"
+
+    # VOD/Series return empty list gracefully
+    assert client.get(
+        "/player_api.php",
+        params={"username": "tivimate", "password": "secret99", "action": "get_vod_streams"},
+    ).json() == []
+
+    # Simple EPG data table returns base64-encoded show title
+    epg_tbl = client.get(
+        "/player_api.php",
+        params={
+            "username": "tivimate",
+            "password": "secret99",
+            "action": "get_simple_data_table",
+            "stream_id": espn["stream_id"],
+        },
+    ).json()
+    assert len(epg_tbl["epg_listings"]) == 1
+    decoded_title = base64.b64decode(epg_tbl["epg_listings"][0]["title"]).decode("utf-8")
+    assert decoded_title == "SportsCenter Live"
+
+    # xmltv.php & get.php
+    assert client.get("/xmltv.php", params={"username": "tivimate", "password": "wrong"}).status_code == 401
+    xmltv_php = client.get("/xmltv.php", params={"username": "tivimate", "password": "secret99"})
+    assert xmltv_php.status_code == 200
+    assert 'id="directv.30303.gracenote2epg"' in xmltv_php.text
+    assert "SportsCenter Live" in xmltv_php.text
+
+    get_php = client.get("/get.php", params={"username": "tivimate", "password": "secret99"})
+    assert get_php.status_code == 200
+    assert "/xmltv.php?username=tivimate&password=secret99" in get_php.text
+
+    # Live stream playback redirect (both /live/... and compact /user/pass/id.ts)
+    r_live = client.get(
+        f"/live/tivimate/secret99/{espn['stream_id']}.ts",
+        follow_redirects=False,
+    )
+    assert r_live.status_code == 302
+    assert r_live.headers["location"] == "http://iptv.example.local/live/espn.ts"
+
+    r_compact = client.get(
+        f"/tivimate/secret99/{espn['stream_id']}.m3u8",
+        follow_redirects=False,
+    )
+    assert r_compact.status_code == 302
+    assert r_compact.headers["location"] == "http://iptv.example.local/live/espn.ts"
+
+    # Disabling Xtream blocks access
+    client.put(
+        "/api/xtream/config",
+        json={"enabled": False, "username": "tivimate", "password": "secret99", "stream_mode": "redirect"},
+    )
+    assert client.get("/player_api.php", params={"username": "tivimate", "password": "secret99"}).json()["user_info"]["auth"] == 0
+    assert client.get("/xmltv.php", params={"username": "tivimate", "password": "secret99"}).status_code == 401

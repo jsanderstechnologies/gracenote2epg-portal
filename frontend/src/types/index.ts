@@ -332,3 +332,10 @@ export interface EpgCatalogProfile {
   channel_count: number;
   channels: EpgChannel[];
 }
+
+export interface XtreamConfig {
+  enabled: boolean;
+  username: string;
+  password: string;
+  stream_mode: 'redirect' | 'proxy';
+}

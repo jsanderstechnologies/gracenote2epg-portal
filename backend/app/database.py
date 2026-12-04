@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import secrets
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -132,6 +134,12 @@ class Database:
                     ON m3u_channels(source_id, sort_order ASC);
                 CREATE INDEX IF NOT EXISTS idx_m3u_channels_epg
                     ON m3u_channels(epg_profile_id, epg_channel_id);
+
+                CREATE TABLE IF NOT EXISTS kv_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             # Mark any orphaned 'running' rows from an abrupt container stop as failed
@@ -678,6 +686,80 @@ class Database:
             if self.update_m3u_channel(cid, updates) is not None:
                 count += 1
         return count
+
+    # ----- Key-Value Portal Settings (Xtream Codes, etc.) -----
+
+    def get_kv(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        with self._conn() as conn:
+            row = conn.execute("SELECT value FROM kv_settings WHERE key = ?", (key,)).fetchone()
+            return row["value"] if row else default
+
+    def set_kv(self, key: str, value: str) -> None:
+        now = utc_now_iso()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO kv_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, now),
+            )
+
+    def get_xtream_config(self) -> Dict[str, Any]:
+        raw = self.get_kv("xtream_config")
+        if raw:
+            try:
+                data = json.loads(raw)
+                return {
+                    "enabled": bool(data.get("enabled", True)),
+                    "username": str(data.get("username") or "gracenote"),
+                    "password": str(data.get("password") or ""),
+                    "stream_mode": (
+                        data.get("stream_mode")
+                        if data.get("stream_mode") in ("redirect", "proxy")
+                        else "redirect"
+                    ),
+                }
+            except json.JSONDecodeError:
+                pass
+
+        # Bootstrap defaults (honoring optional XTREAM_USER / XTREAM_PASS env vars)
+        default_user = os.environ.get("XTREAM_USER", "").strip() or "gracenote"
+        default_pass = os.environ.get("XTREAM_PASS", "").strip() or secrets.token_hex(6)
+        cfg = {
+            "enabled": True,
+            "username": default_user,
+            "password": default_pass,
+            "stream_mode": "redirect",
+        }
+        self.set_kv("xtream_config", json.dumps(cfg))
+        return cfg
+
+    def save_xtream_config(
+        self,
+        enabled: bool,
+        username: str,
+        password: str,
+        stream_mode: str = "redirect",
+    ) -> Dict[str, Any]:
+        clean_user = (username or "").strip()
+        clean_pass = (password or "").strip()
+        if not clean_user or not clean_pass:
+            raise ValueError("Xtream username and password cannot be empty.")
+        if "/" in clean_user or "/" in clean_pass:
+            raise ValueError("Xtream username and password cannot contain '/' characters.")
+        mode = stream_mode if stream_mode in ("redirect", "proxy") else "redirect"
+        cfg = {
+            "enabled": bool(enabled),
+            "username": clean_user,
+            "password": clean_pass,
+            "stream_mode": mode,
+        }
+        self.set_kv("xtream_config", json.dumps(cfg))
+        return cfg
 
 
 _db: Optional[Database] = None

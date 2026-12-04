@@ -100,6 +100,7 @@ def export_portal_backup(profile_id: Optional[str] = None) -> Dict[str, Any]:
         "portal_version": portal_version,
         "profiles": exported_profiles,
         "m3u_sources": exported_m3u,
+        "xtream": db.get_xtream_config() if not profile_id else None,
     }
 
 
@@ -203,6 +204,7 @@ def parse_and_validate_backup(raw_bytes: bytes) -> Dict[str, Any]:
         "portal_version": payload.get("portal_version"),
         "profiles": validated_profiles,
         "m3u_sources": raw_m3u,
+        "xtream": payload.get("xtream") if isinstance(payload.get("xtream"), dict) else None,
     }
 
 
@@ -338,6 +340,18 @@ def restore_portal_backup(raw_bytes: bytes, mode: str = "merge") -> Dict[str, An
                         },
                     )
         restored_m3u += 1
+
+    xtream_data = parsed.get("xtream")
+    if isinstance(xtream_data, dict) and xtream_data.get("username") and xtream_data.get("password"):
+        try:
+            db.save_xtream_config(
+                enabled=bool(xtream_data.get("enabled", True)),
+                username=str(xtream_data["username"]),
+                password=str(xtream_data["password"]),
+                stream_mode=str(xtream_data.get("stream_mode") or "redirect"),
+            )
+        except ValueError:
+            pass
 
     get_scheduler().reload()
 

@@ -22,6 +22,7 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import { api, copyToClipboard, formatDateTime } from '../api/client';
+import { XtreamCard } from '../components/XtreamCard';
 import type {
   EpgCatalogProfile,
   EpgChannel,
@@ -468,6 +469,9 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
           ))}
         </div>
       </section>
+
+      {/* Xtream Codes Server Card */}
+      <XtreamCard notify={notify} />
 
       {/* Auto-Match Drawer */}
       {showAutoMatch && (
