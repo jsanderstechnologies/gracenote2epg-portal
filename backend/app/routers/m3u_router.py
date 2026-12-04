@@ -501,7 +501,13 @@ async def serve_stalker_stream(
     if effective_mode != "proxy":
         return RedirectResponse(url=target_url, status_code=302)
 
-    return await proxy_live_stream(target_url, mag_headers, try_lavf_fallback=True)
+    return await proxy_live_stream(
+        target_url,
+        mag_headers,
+        try_lavf_fallback=True,
+        resolve_fn=lambda: resolve_stalker_stream_url(ch),
+        source_id=ch.get("source_id") or "",
+    )
 
 
 @feed_router.get("/xmltv/combined.xml", dependencies=[Depends(require_xmltv_access)])

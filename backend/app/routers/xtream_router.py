@@ -227,7 +227,14 @@ async def _serve_live_stream(request: Request, username: str, password: str, str
     if not use_proxy:
         return RedirectResponse(url=target_url, status_code=302)
 
-    return await proxy_live_stream(target_url, req_headers, try_lavf_fallback=True)
+    is_stalker = (ch.get("stream_url") or "").startswith("stalker://")
+    return await proxy_live_stream(
+        target_url,
+        req_headers,
+        try_lavf_fallback=True,
+        resolve_fn=(lambda: resolve_stalker_stream_url(ch)) if is_stalker else None,
+        source_id=(ch.get("source_id") or "") if is_stalker else "",
+    )
 
 
 @xtream_router.api_route("/live/{username}/{password}/{stream_spec}", methods=["GET", "HEAD"])

@@ -8,12 +8,13 @@ import logging
 import re
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 
 import httpx
 import requests
 from fastapi import HTTPException, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 
 from .database import get_db
@@ -31,6 +32,7 @@ MAG_USER_AGENT = (
     "(KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
 )
 LAVF_USER_AGENT = "Lavf/53.32.100"
+VLC_USER_AGENT = "VLC/3.0.20 LibVLC/3.0.20"
 MAG_VER = (
     "ImageDescription: 0.2.18-r14-pub-250; ImageDate: Fri Jan 15 15:20:44 EET 2016; "
     "PORTAL version: 5.1.0; API Version: JS API version: 328; "
@@ -728,10 +730,15 @@ class StalkerClient:
             if c and pair not in attempts:
                 attempts.append(pair)
 
+        # Xtream-UI / XUI.ONE portals return '/play/live.php?...&play_token=' in get_all_channels;
+        # their create_link expects 'ffrt http://localhost/ch/<stream_id>' first to avoid wasting tokens.
+        if stream_id and "/play/live.php" in (cmd or "").lower():
+            _add_attempt(f"ffrt http://localhost/ch/{stream_id}", "")
+            _add_attempt(f"ffrt http://localhost/ch/{stream_id}", "undefined")
+
         _add_attempt(cmd, "undefined")
         _add_attempt(cmd, "")
         if stream_id:
-            # Standard Xtream-UI / XUI.ONE create_link formats when cmd is already a /play/live.php URL
             _add_attempt(f"ffrt http://localhost/ch/{stream_id}", "undefined")
             _add_attempt(f"ffrt http://localhost/ch/{stream_id}", "")
             _add_attempt(f"ffmpeg http://localhost/ch/{stream_id}", "")
@@ -899,16 +906,56 @@ def resolve_stalker_stream_url(channel: Dict[str, Any]) -> Tuple[str, Dict[str, 
     )
 
 
+def _build_stream_ua_variants(
+    mag_headers: Dict[str, str],
+    preferred_ua: str = "",
+) -> List[Tuple[str, Dict[str, str]]]:
+    """Return ordered (label, headers) attempts for live Stalker stream playback."""
+    variants: Dict[str, Dict[str, str]] = {
+        "Lavf": {
+            "User-Agent": LAVF_USER_AGENT,
+            "Accept": "*/*",
+            "Connection": "keep-alive",
+        },
+        "MAG200": {k: v for k, v in mag_headers.items() if v},
+        "VLC": {
+            "User-Agent": VLC_USER_AGENT,
+            "Accept": "*/*",
+            "Connection": "keep-alive",
+        },
+    }
+    order = ["Lavf", "MAG200", "VLC"]
+    if preferred_ua in order:
+        order = [preferred_ua] + [k for k in order if k != preferred_ua]
+    return [(label, variants[label]) for label in order]
+
+
+def _get_preferred_stream_ua(source_id: str) -> str:
+    with _TOKEN_LOCK:
+        entry = _TOKEN_CACHE.get(source_id)
+        return str((entry or {}).get("stream_ua") or "")
+
+
+def _set_preferred_stream_ua(source_id: str, ua_label: str) -> None:
+    if not source_id or not ua_label:
+        return
+    with _TOKEN_LOCK:
+        entry = _TOKEN_CACHE.get(source_id)
+        if entry is not None:
+            entry["stream_ua"] = ua_label
+
+
 def probe_channel_stream(channel: Dict[str, Any]) -> Dict[str, Any]:
-    """Resolve and probe a channel's live stream (reads up to 4 KB) to diagnose VLC playback."""
+    """Resolve and probe a channel's live stream (reads up to 4 KB) with fresh tokens per UA retry."""
     stream_url = (channel.get("stream_url") or "").strip()
     parsed = parse_stalker_stream_uri(stream_url)
     raw_cmd = parsed["cmd"] if parsed else ""
+    source_id = parsed["source_id"] if parsed else ""
     stream_mode = "redirect"
 
     if parsed:
         try:
-            resolved_url, mag_headers, stream_mode = resolve_stalker_stream_url(channel)
+            first_url, mag_headers, stream_mode = resolve_stalker_stream_url(channel)
         except Exception as exc:
             return {
                 "ok": False,
@@ -922,32 +969,37 @@ def probe_channel_stream(channel: Dict[str, Any]) -> Dict[str, Any]:
                 "used_user_agent": "",
                 "error": str(exc),
             }
-        header_variants = [
-            ("MAG200", mag_headers),
-            (
-                "Lavf",
-                {
-                    "User-Agent": LAVF_USER_AGENT,
-                    "Cookie": mag_headers.get("Cookie", ""),
-                    "Referer": mag_headers.get("Referer", ""),
-                    "Accept": "*/*",
-                },
-            ),
-        ]
+        pref_ua = _get_preferred_stream_ua(source_id)
+        header_variants = _build_stream_ua_variants(mag_headers, preferred_ua=pref_ua)
     else:
-        resolved_url = stream_url
+        first_url = stream_url
         header_variants = [("Default", {"User-Agent": LAVF_USER_AGENT, "Accept": "*/*"})]
 
+    last_url = first_url
     last_status = None
     last_ct = ""
-    last_err = ""
     last_ua = ""
+    attempt_notes: List[str] = []
+    body_snippet = ""
 
-    for ua_label, hdrs in header_variants:
+    for idx, (ua_label, hdrs) in enumerate(header_variants):
         last_ua = ua_label
+        # For Stalker portals with single-use play_tokens, always mint a fresh URL on retry!
+        if parsed and idx > 0:
+            try:
+                cur_url, fresh_mag, _ = resolve_stalker_stream_url(channel)
+                if ua_label == "MAG200":
+                    hdrs = {k: v for k, v in fresh_mag.items() if v}
+            except Exception as exc:
+                attempt_notes.append(f"{ua_label}:resolve_err({exc})")
+                continue
+        else:
+            cur_url = first_url
+        last_url = cur_url
+
         try:
             with requests.get(
-                resolved_url,
+                cur_url,
                 headers={k: v for k, v in hdrs.items() if v},
                 stream=True,
                 timeout=12,
@@ -961,11 +1013,13 @@ def probe_channel_stream(channel: Dict[str, Any]) -> Dict[str, Any]:
                         if chunk:
                             sample = chunk
                             break
+                    if source_id:
+                        _set_preferred_stream_ua(source_id, ua_label)
                     return {
                         "ok": True,
                         "is_stalker": bool(parsed),
                         "raw_cmd": raw_cmd,
-                        "resolved_url": resolved_url,
+                        "resolved_url": cur_url,
                         "stream_mode": stream_mode,
                         "http_status": resp.status_code,
                         "content_type": last_ct,
@@ -973,21 +1027,42 @@ def probe_channel_stream(channel: Dict[str, Any]) -> Dict[str, Any]:
                         "used_user_agent": ua_label,
                         "error": "",
                     }
-                last_err = f"Upstream returned HTTP {resp.status_code} ({last_ct or 'no content-type'})"
+                # Capture any short diagnostic text returned by the server
+                if not body_snippet and ("text" in last_ct.lower() or "json" in last_ct.lower()):
+                    try:
+                        raw_b = next(resp.iter_content(chunk_size=256), b"")
+                        txt = raw_b.decode("utf-8", errors="ignore").strip()
+                        txt = re.sub(r"<[^>]+>", " ", txt)
+                        txt = re.sub(r"\s+", " ", txt).strip()[:120]
+                        if txt:
+                            body_snippet = txt
+                    except Exception:
+                        pass
+                attempt_notes.append(f"{ua_label}:{resp.status_code}")
         except Exception as exc:
-            last_err = str(exc)
+            attempt_notes.append(f"{ua_label}:{exc}")
+
+    hint = ""
+    if last_status == 456:
+        hint = " (HTTP 456 on Stalker/XUI usually means this MAC is active on another device/max connections, or requires a matching Serial Number/Device ID in Creds)"
+    body_note = f' — "{body_snippet}"' if body_snippet else ""
+    summary_err = (
+        f"Upstream failed [{', '.join(attempt_notes)}]{body_note}{hint}"
+        if attempt_notes
+        else "Stream probe failed"
+    )
 
     return {
         "ok": False,
         "is_stalker": bool(parsed),
         "raw_cmd": raw_cmd,
-        "resolved_url": resolved_url,
+        "resolved_url": last_url,
         "stream_mode": stream_mode,
         "http_status": last_status,
         "content_type": last_ct,
         "bytes_read": 0,
         "used_user_agent": last_ua,
-        "error": last_err or "Stream probe failed",
+        "error": summary_err,
     }
 
 
@@ -995,31 +1070,37 @@ async def proxy_live_stream(
     target_url: str,
     headers: Dict[str, str],
     try_lavf_fallback: bool = True,
+    resolve_fn: Optional[Callable[[], Tuple[str, Dict[str, str], str]]] = None,
+    source_id: str = "",
 ) -> Response:
-    """Proxy a live MPEG-TS or HLS stream with MAG->Lavf User-Agent fallback and HLS URL rewriting."""
+    """Proxy a live MPEG-TS or HLS stream with fresh-token Lavf/MAG/VLC fallback and HLS URL rewriting."""
     clean_primary = {k: v for k, v in headers.items() if v}
-    header_attempts: List[Dict[str, str]] = [clean_primary]
-    if try_lavf_fallback and clean_primary.get("User-Agent") != LAVF_USER_AGENT:
-        lavf_hdrs = {
-            "User-Agent": LAVF_USER_AGENT,
-            "Accept": "*/*",
-        }
-        if clean_primary.get("Cookie"):
-            lavf_hdrs["Cookie"] = clean_primary["Cookie"]
-        if clean_primary.get("Referer"):
-            lavf_hdrs["Referer"] = clean_primary["Referer"]
-        header_attempts.append(lavf_hdrs)
+    if try_lavf_fallback:
+        pref_ua = _get_preferred_stream_ua(source_id) if source_id else ""
+        attempt_specs = _build_stream_ua_variants(clean_primary, preferred_ua=pref_ua)
+    else:
+        attempt_specs = [("Primary", clean_primary)]
 
     client: Optional[httpx.AsyncClient] = None
     upstream: Optional[httpx.Response] = None
     last_error = ""
 
-    for hdrs in header_attempts:
+    for idx, (ua_label, hdrs) in enumerate(attempt_specs):
+        cur_url = target_url
+        if idx > 0 and resolve_fn is not None:
+            try:
+                cur_url, fresh_mag, _ = await run_in_threadpool(resolve_fn)
+                if ua_label == "MAG200":
+                    hdrs = {k: v for k, v in fresh_mag.items() if v}
+            except Exception as exc:
+                last_error = str(exc)
+                continue
+
         client = httpx.AsyncClient(
             follow_redirects=True,
             timeout=httpx.Timeout(15.0, read=None),
         )
-        req = client.build_request("GET", target_url, headers=hdrs)
+        req = client.build_request("GET", cur_url, headers=hdrs)
         try:
             upstream = await client.send(req, stream=True)
         except Exception as exc:
@@ -1030,14 +1111,16 @@ async def proxy_live_stream(
             continue
 
         if upstream.status_code < 400:
+            if source_id:
+                _set_preferred_stream_ua(source_id, ua_label)
             break
 
-        last_error = f"Upstream returned HTTP {upstream.status_code}"
+        last_error = f"Upstream returned HTTP {upstream.status_code} ({ua_label})"
         logger.warning(
             "Stalker/M3U proxy upstream HTTP %s for %s (UA=%s)",
             upstream.status_code,
-            target_url.split("?")[0],
-            hdrs.get("User-Agent", ""),
+            cur_url.split("?")[0],
+            ua_label,
         )
         await upstream.aclose()
         await client.aclose()
