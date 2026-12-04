@@ -71,11 +71,44 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     }
   };
 
-  const copyUrl = (key: string, text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedKey(key);
-    notify('success', 'Copied feed URL to clipboard');
-    setTimeout(() => setCopiedKey(null), 2000);
+  const copyUrl = async (key: string, text: string) => {
+    let copied = false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (!copied) {
+      // Fallback for plain HTTP LAN origins (where navigator.clipboard is unavailable)
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.top = '-9999px';
+      textarea.style.left = '-9999px';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      textarea.setSelectionRange(0, text.length);
+      try {
+        copied = document.execCommand('copy');
+      } catch {
+        copied = false;
+      }
+      document.body.removeChild(textarea);
+    }
+
+    if (copied) {
+      setCopiedKey(key);
+      notify('success', 'Copied feed URL to clipboard');
+      setTimeout(() => setCopiedKey(null), 2000);
+    } else {
+      notify('error', 'Could not copy automatically — click the URL text to select and copy it');
+    }
   };
 
   if (loading || !data) {
@@ -266,7 +299,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             >
               <div className="min-w-0">
                 <div className="text-[11px] font-medium text-slate-400">{item.label}</div>
-                <div className="text-xs font-mono text-sky-300 truncate mt-0.5">{item.url}</div>
+                <div className="text-xs font-mono text-sky-300 truncate mt-0.5 select-all">{item.url}</div>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
