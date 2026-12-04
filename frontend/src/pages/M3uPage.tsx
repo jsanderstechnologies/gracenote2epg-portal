@@ -20,6 +20,7 @@ import {
   Unlink,
   ChevronLeft,
   ChevronRight,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { api, copyToClipboard, formatDateTime } from '../api/client';
 import { XtreamCard } from '../components/XtreamCard';
@@ -28,8 +29,53 @@ import type {
   EpgChannel,
   M3uChannel,
   M3uCombinedSummary,
+  M3uOutputConfig,
   M3uSource,
 } from '../types';
+
+const DEFAULT_OUTPUT_CONFIG: M3uOutputConfig = {
+  only_mapped_channels: true,
+  use_epg_channel_number: true,
+  use_epg_channel_name: true,
+  use_epg_logo: true,
+  epg_name_style: 'clean',
+  auto_match_on_import: true,
+};
+
+function formatEpgChannelName(
+  meta: EpgChannel,
+  style: M3uOutputConfig['epg_name_style']
+): string {
+  const primary = (meta.primary_name || '').trim();
+  const callSign = (meta.call_sign || '').trim();
+  const chNum = (meta.channel_number || '').trim();
+  const displayNames = (meta.display_names || []).map((d) => d.trim()).filter(Boolean);
+
+  if (style === 'primary') return primary || callSign || meta.channel_id;
+  if (style === 'callsign') return callSign || primary || meta.channel_id;
+
+  let base = callSign;
+  if (!base && primary) {
+    base = chNum && primary.startsWith(`${chNum} `) ? primary.slice(chNum.length + 1).trim() : primary;
+  }
+  if (!base) base = primary || meta.channel_id;
+
+  let affiliate = '';
+  for (const dn of displayNames) {
+    if (dn === chNum || dn === primary || dn.toLowerCase() === base.toLowerCase()) continue;
+    if (/^\d+(?:\.\d+)?$/.test(dn)) continue;
+    affiliate = dn;
+    break;
+  }
+  if (
+    affiliate &&
+    !base.toLowerCase().includes(affiliate.toLowerCase()) &&
+    !affiliate.toLowerCase().includes(base.toLowerCase())
+  ) {
+    return `${base} (${affiliate})`;
+  }
+  return base;
+}
 
 interface M3uPageProps {
   xmltvKeyRequired: boolean;
@@ -41,6 +87,8 @@ const PAGE_SIZE = 50;
 export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) => {
   const [sources, setSources] = useState<M3uSource[]>([]);
   const [summary, setSummary] = useState<M3uCombinedSummary | null>(null);
+  const [outputConfig, setOutputConfig] = useState<M3uOutputConfig>(DEFAULT_OUTPUT_CONFIG);
+  const [savingOutputCfg, setSavingOutputCfg] = useState(false);
   const [channels, setChannels] = useState<M3uChannel[]>([]);
   const [groups, setGroups] = useState<string[]>([]);
   const [catalog, setCatalog] = useState<EpgCatalogProfile[]>([]);
@@ -110,6 +158,9 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
       ]);
       setSources(sumRes.sources);
       setSummary(chRes.summary);
+      if (chRes.summary?.output_config) {
+        setOutputConfig(chRes.summary.output_config);
+      }
       setChannels(chRes.channels);
       setGroups(chRes.groups);
     } catch (err) {
@@ -138,6 +189,23 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
     }
     return map;
   }, [catalog]);
+
+  const handleOutputConfigChange = async (patch: Partial<M3uOutputConfig>) => {
+    const next: M3uOutputConfig = { ...outputConfig, ...patch };
+    setOutputConfig(next);
+    setSavingOutputCfg(true);
+    try {
+      const res = await api.saveM3uOutputConfig(next);
+      setOutputConfig(res.output_config);
+      setSummary(res.summary);
+      notify('success', 'Updated M3U & Xtream output rules');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to save output rules');
+      await loadAll();
+    } finally {
+      setSavingOutputCfg(false);
+    }
+  };
 
   const handleCopy = async (key: string, text: string) => {
     const ok = await copyToClipboard(text);
@@ -180,9 +248,13 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
           content: newPaste,
         });
       }
+      const autoMsg =
+        res.auto_match && res.auto_match.matched > 0
+          ? `, auto-matched ${res.auto_match.matched} to EPG`
+          : '';
       notify(
         'success',
-        `Loaded "${res.source.name}" (${res.sync.total} channels: ${res.sync.added} added, ${res.sync.updated} updated)`
+        `Loaded "${res.source.name}" (${res.sync.total} channels: ${res.sync.added} added, ${res.sync.updated} updated${autoMsg})`
       );
       setShowAddModal(false);
       setNewId('');
@@ -214,9 +286,13 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
     setBusy(true);
     try {
       const res = await api.refreshM3uSource(src.id);
+      const autoMsg =
+        res.auto_match && res.auto_match.matched > 0
+          ? `, auto-matched ${res.auto_match.matched} new`
+          : '';
       notify(
         'success',
-        `Refreshed "${src.name}" (${res.sync.total} channels: +${res.sync.added} / -${res.sync.removed}; existing mappings kept)`
+        `Refreshed "${src.name}" (${res.sync.total} channels: +${res.sync.added} / -${res.sync.removed}${autoMsg}; existing mappings kept)`
       );
       await loadAll();
     } catch (err) {
@@ -316,10 +392,10 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
 
   const openChannelEditor = (ch: M3uChannel) => {
     setEditingChannel(ch);
-    setEditChno(ch.custom_chno || ch.tvg_chno || '');
-    setEditName(ch.custom_name || ch.name || '');
-    setEditGroup(ch.custom_group || ch.group_title || '');
-    setEditLogo(ch.custom_logo || ch.tvg_logo || '');
+    setEditChno(ch.custom_chno || '');
+    setEditName(ch.custom_name || '');
+    setEditGroup(ch.custom_group || '');
+    setEditLogo(ch.custom_logo || '');
   };
 
   const saveChannelEdit = async (e: React.FormEvent) => {
@@ -327,14 +403,14 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
     if (!editingChannel) return;
     try {
       const res = await api.updateM3uChannel(editingChannel.id, {
-        custom_chno: editChno.trim() === editingChannel.tvg_chno ? '' : editChno.trim(),
-        custom_name: editName.trim() === editingChannel.name ? '' : editName.trim(),
-        custom_group: editGroup.trim() === editingChannel.group_title ? '' : editGroup.trim(),
-        custom_logo: editLogo.trim() === editingChannel.tvg_logo ? '' : editLogo.trim(),
+        custom_chno: editChno.trim(),
+        custom_name: editName.trim(),
+        custom_group: editGroup.trim(),
+        custom_logo: editLogo.trim(),
       });
       setChannels((prev) => prev.map((c) => (c.id === editingChannel.id ? res.channel : c)));
       setEditingChannel(null);
-      notify('success', 'Updated channel details');
+      notify('success', 'Updated channel overrides');
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to update channel');
     }
@@ -420,16 +496,30 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
           <div>
             <h2 className="text-base font-semibold text-white">Custom Combined Output Feeds</h2>
             <p className="text-xs text-slate-400">
-              Every enabled channel&apos;s <code className="font-mono text-slate-300">tvg-id</code> in <code className="font-mono text-slate-300">/playlist.m3u</code> automatically matches <code className="font-mono text-slate-300">/xmltv/combined.xml</code> across all linked profiles.
+              {outputConfig.only_mapped_channels ? (
+                <>
+                  Only channels matched to an active EPG profile are included in{' '}
+                  <code className="font-mono text-slate-300">/playlist.m3u</code> and Xtream Codes, using EPG channel numbers &amp; names by default.
+                </>
+              ) : (
+                <>
+                  Every enabled channel&apos;s <code className="font-mono text-slate-300">tvg-id</code> in{' '}
+                  <code className="font-mono text-slate-300">/playlist.m3u</code> automatically matches{' '}
+                  <code className="font-mono text-slate-300">/xmltv/combined.xml</code> across all linked profiles.
+                </>
+              )}
             </p>
           </div>
           {summary && (
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-300">
-                <strong className="text-white">{summary.enabled_channels_count}</strong> enabled ch
+              <span className="px-2.5 py-1 rounded-lg bg-sky-950/60 border border-sky-500/40 text-sky-200">
+                <strong className="text-white">{summary.output_channels_count}</strong> in output
               </span>
               <span className="px-2.5 py-1 rounded-lg bg-emerald-950/50 border border-emerald-500/30 text-emerald-300">
                 <strong>{summary.mapped_channels_count}</strong> mapped
+              </span>
+              <span className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-300">
+                <strong className="text-white">{summary.enabled_channels_count}</strong> enabled ch
               </span>
               <span className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-sky-300">
                 <strong>{summary.linked_profiles.length}</strong> EPG profile(s)
@@ -478,6 +568,90 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
               </div>
             </div>
           ))}
+        </div>
+
+        {/* Output Rules (applies to /playlist.m3u and Xtream Codes) */}
+        <div className="border-t border-slate-800/80 pt-3.5 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
+              <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
+              Output Rules (M3U &amp; Xtream Codes)
+            </div>
+            {savingOutputCfg && (
+              <span className="inline-flex items-center gap-1 text-[11px] text-sky-400">
+                <Loader2 className="w-3 h-3 animate-spin" /> Saving…
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-slate-300">
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={outputConfig.only_mapped_channels}
+                disabled={savingOutputCfg}
+                onChange={(e) => handleOutputConfigChange({ only_mapped_channels: e.target.checked })}
+                className="rounded border-slate-600 bg-slate-950 text-sky-500 cursor-pointer"
+              />
+              <span>Only include EPG-matched channels</span>
+            </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={outputConfig.use_epg_channel_number}
+                disabled={savingOutputCfg}
+                onChange={(e) => handleOutputConfigChange({ use_epg_channel_number: e.target.checked })}
+                className="rounded border-slate-600 bg-slate-950 text-sky-500 cursor-pointer"
+              />
+              <span>Use EPG channel #</span>
+            </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={outputConfig.use_epg_channel_name}
+                disabled={savingOutputCfg}
+                onChange={(e) => handleOutputConfigChange({ use_epg_channel_name: e.target.checked })}
+                className="rounded border-slate-600 bg-slate-950 text-sky-500 cursor-pointer"
+              />
+              <span>Use EPG channel name</span>
+            </label>
+            {outputConfig.use_epg_channel_name && (
+              <select
+                value={outputConfig.epg_name_style}
+                disabled={savingOutputCfg}
+                onChange={(e) =>
+                  handleOutputConfigChange({
+                    epg_name_style: e.target.value as M3uOutputConfig['epg_name_style'],
+                  })
+                }
+                aria-label="EPG name format"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-200 focus:border-sky-500 focus:outline-none"
+              >
+                <option value="clean">Style: Clean (Callsign / Affiliate)</option>
+                <option value="primary">Style: Full EPG Primary (Ch# + Name)</option>
+                <option value="callsign">Style: Callsign only</option>
+              </select>
+            )}
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={outputConfig.use_epg_logo}
+                disabled={savingOutputCfg}
+                onChange={(e) => handleOutputConfigChange({ use_epg_logo: e.target.checked })}
+                className="rounded border-slate-600 bg-slate-950 text-sky-500 cursor-pointer"
+              />
+              <span>Use EPG logo</span>
+            </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={outputConfig.auto_match_on_import}
+                disabled={savingOutputCfg}
+                onChange={(e) => handleOutputConfigChange({ auto_match_on_import: e.target.checked })}
+                className="rounded border-slate-600 bg-slate-950 text-sky-500 cursor-pointer"
+              />
+              <span>Auto-match on import/refresh</span>
+            </label>
+          </div>
         </div>
       </section>
 
@@ -739,8 +913,8 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
               <thead className="bg-slate-950/60 uppercase text-slate-400">
                 <tr>
                   <th className="px-4 py-3 w-10">On</th>
-                  <th className="px-3 py-3 w-20">Ch #</th>
-                  <th className="px-3 py-3">M3U Channel</th>
+                  <th className="px-3 py-3 w-20">Output Ch #</th>
+                  <th className="px-3 py-3">Output Channel</th>
                   <th className="px-3 py-3">Group / Source</th>
                   <th className="px-3 py-3">Mapped EPG Profile & Channel</th>
                   <th className="px-4 py-3 text-right">Actions</th>
@@ -748,20 +922,36 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
               </thead>
               <tbody className="divide-y divide-slate-800/80">
                 {pagedChannels.map((ch) => {
-                  const displayChno = ch.custom_chno || ch.tvg_chno || '—';
-                  const displayName = ch.custom_name || ch.name;
-                  const displayGroup = ch.custom_group || ch.group_title || '—';
                   const mappedMeta =
                     ch.epg_profile_id && ch.epg_channel_id
                       ? epgLookup.get(`${ch.epg_profile_id}::${ch.epg_channel_id}`)
                       : undefined;
-                  const logo = ch.custom_logo || ch.tvg_logo || mappedMeta?.icon || '';
                   const isMapped = Boolean(ch.epg_profile_id && ch.epg_channel_id);
+                  const excludedByRule = outputConfig.only_mapped_channels && !mappedMeta;
+
+                  const displayChno =
+                    ch.custom_chno ||
+                    (outputConfig.use_epg_channel_number && mappedMeta?.channel_number) ||
+                    ch.tvg_chno ||
+                    '—';
+                  const displayName =
+                    ch.custom_name ||
+                    (outputConfig.use_epg_channel_name && mappedMeta
+                      ? formatEpgChannelName(mappedMeta, outputConfig.epg_name_style)
+                      : '') ||
+                    ch.name;
+                  const displayGroup = ch.custom_group || ch.group_title || '—';
+                  const logo =
+                    ch.custom_logo ||
+                    (outputConfig.use_epg_logo && mappedMeta?.icon) ||
+                    ch.tvg_logo ||
+                    mappedMeta?.icon ||
+                    '';
 
                   return (
                     <tr
                       key={ch.id}
-                      className={`hover:bg-slate-800/30 ${!ch.enabled ? 'opacity-50' : ''}`}
+                      className={`hover:bg-slate-800/30 ${!ch.enabled || excludedByRule ? 'opacity-55' : ''}`}
                     >
                       <td className="px-4 py-2.5">
                         <input
@@ -772,7 +962,10 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                         />
                       </td>
                       <td className="px-3 py-2.5 font-mono text-sky-300 font-semibold">
-                        {displayChno}
+                        <div>{displayChno}</div>
+                        {ch.tvg_chno && displayChno !== ch.tvg_chno && (
+                          <div className="text-[10px] font-normal text-slate-500">m3u: {ch.tvg_chno}</div>
+                        )}
                       </td>
                       <td className="px-3 py-2.5">
                         <div className="flex items-center gap-2.5 min-w-[180px]">
@@ -790,6 +983,11 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                             <div className="font-medium text-white truncate max-w-[230px]">
                               {displayName}
                             </div>
+                            {displayName !== ch.name && (
+                              <div className="text-[10px] text-slate-400 truncate max-w-[230px]">
+                                M3U: {ch.name}
+                              </div>
+                            )}
                             {ch.tvg_id && (
                               <div className="text-[10px] font-mono text-slate-500 truncate max-w-[230px]">
                                 orig: {ch.tvg_id}
@@ -820,6 +1018,14 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                                   : ch.epg_channel_id}
                               </span>
                             </button>
+                            {!mappedMeta && outputConfig.only_mapped_channels && (
+                              <span
+                                className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-500/30 text-[10px] text-amber-300"
+                                title="Channel ID not found in current xmltv.xml; excluded from output"
+                              >
+                                Missing in EPG
+                              </span>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleClearMapping(ch)}
@@ -830,13 +1036,20 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                             </button>
                           </div>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => openEpgPicker(ch)}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-dashed border-slate-700 hover:border-sky-500/60 bg-slate-950/60 px-2.5 py-1 text-slate-400 hover:text-sky-300 transition cursor-pointer"
-                          >
-                            <AlertCircle className="w-3.5 h-3.5 text-amber-400/80" /> Map EPG Channel…
-                          </button>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => openEpgPicker(ch)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-dashed border-slate-700 hover:border-sky-500/60 bg-slate-950/60 px-2.5 py-1 text-slate-400 hover:text-sky-300 transition cursor-pointer"
+                            >
+                              <AlertCircle className="w-3.5 h-3.5 text-amber-400/80" /> Map EPG Channel…
+                            </button>
+                            {outputConfig.only_mapped_channels && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-950/50 border border-amber-500/30 text-[10px] text-amber-300">
+                                Excluded
+                              </span>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td className="px-4 py-2.5 text-right">
@@ -1104,34 +1317,38 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
               </button>
             </div>
             <form onSubmit={saveChannelEdit} className="p-5 space-y-3.5">
+              <p className="text-[11px] text-slate-400">
+                Leave any field blank to automatically use the matched EPG channel value (or original M3U value if EPG override is disabled).
+              </p>
               <div>
-                <label className="block text-xs text-slate-300 mb-1">Channel Number (tvg-chno)</label>
+                <label className="block text-xs text-slate-300 mb-1">Custom Channel Number Override</label>
                 <input
                   value={editChno}
                   onChange={(e) => setEditChno(e.target.value)}
-                  placeholder="e.g. 5.1 or 101"
+                  placeholder={`Auto (EPG or M3U: ${editingChannel.tvg_chno || 'none'})`}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono text-white focus:border-sky-500 focus:outline-none"
                 />
               </div>
               <div>
-                <label className="block text-xs text-slate-300 mb-1">Display Name</label>
+                <label className="block text-xs text-slate-300 mb-1">Custom Display Name Override</label>
                 <input
                   value={editName}
                   onChange={(e) => setEditName(e.target.value)}
+                  placeholder={`Auto (EPG or M3U: ${editingChannel.name})`}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-sky-500 focus:outline-none"
                 />
               </div>
               <div>
-                <label className="block text-xs text-slate-300 mb-1">Group Title</label>
+                <label className="block text-xs text-slate-300 mb-1">Custom Group Title Override</label>
                 <input
                   value={editGroup}
                   onChange={(e) => setEditGroup(e.target.value)}
-                  placeholder="e.g. Locals, Sports, News"
+                  placeholder={`Auto (M3U: ${editingChannel.group_title || 'Uncategorized'})`}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-sky-500 focus:outline-none"
                 />
               </div>
               <div>
-                <label className="block text-xs text-slate-300 mb-1">Logo URL (leave blank to use EPG icon)</label>
+                <label className="block text-xs text-slate-300 mb-1">Custom Logo URL Override</label>
                 <input
                   value={editLogo}
                   onChange={(e) => setEditLogo(e.target.value)}

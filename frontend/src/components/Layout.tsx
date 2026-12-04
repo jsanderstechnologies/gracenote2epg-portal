@@ -76,7 +76,7 @@ export const Layout: React.FC<LayoutProps> = ({
         <div className="min-w-0">
           <div className="text-sm font-bold text-white tracking-tight truncate">Gracenote2EPG</div>
           <div className="text-[11px] text-slate-400 truncate">
-            v{authStatus?.gracenote2epg_version || '…'} · Portal
+            g2epg {authStatus?.gracenote2epg_version || '…'} · Portal v{authStatus?.portal_version || '…'}
           </div>
         </div>
       </div>

@@ -11,9 +11,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .database import get_db
 from .m3u_service import (
-    _epg_icon_lookup,
-    _sort_m3u_output_channels,
     combined_channel_id,
+    resolve_output_channels,
 )
 from .profiles import profile_paths, validate_profile_id
 from .settings import get_settings
@@ -68,16 +67,8 @@ def build_auth_response(
 
 
 def _enabled_channels_and_categories() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, str]]:
-    db = get_db()
-    channels = _sort_m3u_output_channels(
-        db.list_m3u_channels(only_enabled_sources=True, only_enabled_channels=True)
-    )
-    group_names = sorted(
-        {
-            (ch.get("custom_group") or ch.get("group_title") or ch.get("source_name") or "Uncategorized").strip()
-            for ch in channels
-        }
-    )
+    channels = resolve_output_channels()
+    group_names = sorted({ch["effective_group"] for ch in channels})
     categories: List[Dict[str, Any]] = []
     name_to_id: Dict[str, str] = {}
     for idx, gname in enumerate(group_names, start=1):
@@ -94,29 +85,18 @@ def get_live_categories() -> List[Dict[str, Any]]:
 
 def get_live_streams(category_id: Optional[str] = None) -> List[Dict[str, Any]]:
     channels, _, name_to_id = _enabled_channels_and_categories()
-    mapped_profiles = {
-        c["epg_profile_id"] for c in channels if c.get("epg_profile_id") and c.get("epg_channel_id")
-    }
-    epg_icons = _epg_icon_lookup(mapped_profiles)
 
     streams: List[Dict[str, Any]] = []
     for idx, ch in enumerate(channels, start=1):
-        gname = (
-            ch.get("custom_group") or ch.get("group_title") or ch.get("source_name") or "Uncategorized"
-        ).strip()
+        gname = ch["effective_group"]
         cat_id = name_to_id.get(gname, "1")
         if category_id and str(category_id) != cat_id:
             continue
 
-        pid = ch.get("epg_profile_id")
-        epg_cid = (ch.get("epg_channel_id") or "").strip()
-        epg_id = combined_channel_id(pid, epg_cid) if (pid and epg_cid) else (ch.get("tvg_id") or "")
-
-        name = (ch.get("custom_name") or ch.get("name") or f"Channel {ch['id']}").strip()
-        chno = (ch.get("custom_chno") or ch.get("tvg_chno") or "").strip()
-        logo = (ch.get("custom_logo") or ch.get("tvg_logo") or "").strip()
-        if not logo and pid and epg_cid:
-            logo = epg_icons.get((pid, epg_cid), "")
+        epg_id = ch["effective_tvg_id"]
+        name = ch["effective_name"]
+        chno = ch["effective_chno"]
+        logo = ch["effective_logo"]
 
         num_val = idx
         if chno:

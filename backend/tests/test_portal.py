@@ -478,13 +478,14 @@ def test_m3u_multi_profile_mapping_and_combined_outputs(client):
     profile_paths("default")["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
     profile_paths("directv")["xmltv_file"].write_text(SAMPLE_XMLTV_SECOND, encoding="utf-8")
 
-    # Load two M3U sources (paste + file upload)
+    # Load two M3U sources (paste + file upload) — auto-match runs automatically on import
     r1 = client.post(
         "/api/m3u/sources/paste",
         json={"id": "ota-tuner", "name": "OTA Tuner", "content": SAMPLE_M3U_ONE},
     )
     assert r1.status_code == 201
     assert r1.json()["sync"]["total"] == 2
+    assert r1.json()["auto_match"]["matched"] == 1  # KGTV -> default
 
     r2 = client.post(
         "/api/m3u/sources/upload",
@@ -493,16 +494,20 @@ def test_m3u_multi_profile_mapping_and_combined_outputs(client):
     )
     assert r2.status_code == 201
     assert r2.json()["sync"]["total"] == 1
+    assert r2.json()["auto_match"]["matched"] == 1  # ESPN -> directv
 
-    # Run auto-match across BOTH EPG profiles
+    # Re-run explicit auto-match with overwrite_existing=True across BOTH EPG profiles
     match = client.post(
         "/api/m3u/auto-match",
-        json={"profile_ids": ["default", "directv"], "match_by_number": True},
+        json={"profile_ids": ["default", "directv"], "match_by_number": True, "overwrite_existing": True},
     )
     assert match.status_code == 200
     assert match.json()["matched"] == 2  # KGTV -> default, ESPN -> directv
 
-    # Disable "Hidden Channel" and customize ESPN channel number
+    # Even while enabled, unmapped "Hidden Channel" is excluded by default (only_mapped_channels=True)
+    assert "Hidden Channel" not in client.get("/playlist.m3u").text
+
+    # Disable "Hidden Channel" and customize ESPN channel number/name (overrides EPG defaults)
     chs = client.get("/api/m3u/channels").json()["channels"]
     hidden = next(c for c in chs if c["name"] == "Hidden Channel")
     espn = next(c for c in chs if c["name"] == "ESPN HD")
@@ -600,7 +605,7 @@ def test_xtream_codes_api_end_to_end(client):
     assert auth.json()["user_info"]["auth"] == 1
     assert auth.json()["user_info"]["status"] == "Active"
 
-    # Categories & live streams
+    # Categories & live streams (only EPG-matched channels appear; EPG name/number used)
     cats = client.get(
         "/player_api.php",
         params={"username": "tivimate", "password": "secret99", "action": "get_live_categories"},
@@ -608,12 +613,14 @@ def test_xtream_codes_api_end_to_end(client):
     cat_names = [c["category_name"] for c in cats]
     assert "Locals" in cat_names
     assert "Sports" in cat_names
+    assert "Skip" not in cat_names  # Unmapped "Hidden Channel" excluded
 
     streams = client.get(
         "/player_api.php",
         params={"username": "tivimate", "password": "secret99", "action": "get_live_streams"},
     ).json()
-    espn = next(s for s in streams if s["name"] == "ESPN HD")
+    assert len(streams) == 2
+    espn = next(s for s in streams if s["name"] == "ESPN")
     assert espn["epg_channel_id"] == "directv.30303.gracenote2epg"
     assert espn["stream_icon"] == "https://tmsimg.fancybits.co/assets/s30303.png"
 
@@ -715,3 +722,120 @@ def test_xmltv_index_cache_and_invalidation(client):
     s2 = client.get("/api/profiles/default/epg/summary").json()
     assert s2["channels_count"] == 2
     assert s2["programmes_count"] == 2
+
+
+def test_m3u_output_only_mapped_and_epg_metadata(client):
+    """Verify automatic matching with HD/DT suffixes, EPG-only filtering, and EPG ch#/name output."""
+    epg_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="gracenote2epg">
+  <channel id="10101.gracenote2epg">
+    <display-name>5.1 KGTVDT</display-name>
+    <display-name>ABC</display-name>
+    <display-name>KGTVDT</display-name>
+    <display-name>5.1</display-name>
+    <icon src="https://tmsimg.fancybits.co/assets/s10101.png"/>
+  </channel>
+  <channel id="30303.gracenote2epg">
+    <display-name>206 ESPNHD</display-name>
+    <display-name>ESPNHD</display-name>
+    <display-name>206</display-name>
+    <icon src="https://tmsimg.fancybits.co/assets/s30303.png"/>
+  </channel>
+  <programme start="20261202200000 +0000" stop="20261202210000 +0000" channel="30303.gracenote2epg">
+    <title>SportsCenter</title>
+  </programme>
+</tv>
+"""
+    profile_paths("default")["xmltv_file"].write_text(epg_xml, encoding="utf-8")
+
+    iptv_m3u = """#EXTM3U
+#EXTINF:-1 tvg-chno="999" group-title="USA Sports",US: ESPN FHD
+http://iptv.example.local/live/espn_fhd.ts
+#EXTINF:-1 tvg-chno="888" group-title="USA Locals",[US] KGTV HD
+http://iptv.example.local/live/kgtv.ts
+#EXTINF:-1 tvg-chno="777" group-title="Misc",Random Unmatched Channel
+http://iptv.example.local/live/random.ts
+"""
+    r = client.post(
+        "/api/m3u/sources/paste",
+        json={"id": "iptv", "name": "IPTV", "content": iptv_m3u},
+    )
+    assert r.status_code == 201
+    assert r.json()["auto_match"]["matched"] == 2
+    assert r.json()["auto_match"]["unmatched"] == 1
+
+    # Default output rules: only matched channels, using EPG channel numbers & EPG names
+    summary = client.get("/api/m3u/summary").json()["summary"]
+    assert summary["enabled_channels_count"] == 3
+    assert summary["mapped_channels_count"] == 2
+    assert summary["output_channels_count"] == 2
+    assert summary["output_config"]["only_mapped_channels"] is True
+
+    m3u_text = client.get("/playlist.m3u").text
+    assert "Random Unmatched Channel" not in m3u_text
+    assert 'tvg-chno="999"' not in m3u_text
+    assert 'tvg-chno="888"' not in m3u_text
+    assert 'tvg-chno="5.1"' in m3u_text
+    assert 'tvg-chno="206"' in m3u_text
+    assert ",KGTVDT (ABC)" in m3u_text
+    assert ",ESPNHD" in m3u_text
+
+    # Switch EPG name style to "primary" -> uses "<num> <callsign>"
+    upd = client.put(
+        "/api/m3u/output-config",
+        json={
+            "only_mapped_channels": True,
+            "use_epg_channel_number": True,
+            "use_epg_channel_name": True,
+            "use_epg_logo": True,
+            "epg_name_style": "primary",
+            "auto_match_on_import": True,
+        },
+    )
+    assert upd.status_code == 200
+    m3u_primary = client.get("/playlist.m3u").text
+    assert ",5.1 KGTVDT" in m3u_primary
+    assert ",206 ESPNHD" in m3u_primary
+
+    # Disabling only_mapped_channels brings back the unmapped channel
+    upd2 = client.put(
+        "/api/m3u/output-config",
+        json={
+            "only_mapped_channels": False,
+            "use_epg_channel_number": True,
+            "use_epg_channel_name": True,
+            "use_epg_logo": True,
+            "epg_name_style": "callsign",
+            "auto_match_on_import": True,
+        },
+    )
+    assert upd2.status_code == 200
+    assert upd2.json()["summary"]["output_channels_count"] == 3
+    m3u_all = client.get("/playlist.m3u").text
+    assert ",Random Unmatched Channel" in m3u_all
+    assert ",KGTVDT" in m3u_all
+    assert ",KGTVDT (ABC)" not in m3u_all
+
+    # Backup & restore preserves output_config
+    backup_bytes = client.get("/api/backup/export").content
+    client.put(
+        "/api/m3u/output-config",
+        json={
+            "only_mapped_channels": True,
+            "use_epg_channel_number": False,
+            "use_epg_channel_name": False,
+            "use_epg_logo": False,
+            "epg_name_style": "clean",
+            "auto_match_on_import": False,
+        },
+    )
+    rest = client.post(
+        "/api/backup/restore",
+        files={"file": ("full.json", backup_bytes, "application/json")},
+        data={"mode": "replace"},
+    )
+    assert rest.status_code == 200
+    restored_cfg = client.get("/api/m3u/output-config").json()
+    assert restored_cfg["only_mapped_channels"] is False
+    assert restored_cfg["epg_name_style"] == "callsign"
+

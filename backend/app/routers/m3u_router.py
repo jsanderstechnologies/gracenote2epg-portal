@@ -68,6 +68,15 @@ class AutoMatchRequest(BaseModel):
     overwrite_existing: bool = False
 
 
+class M3uOutputConfigRequest(BaseModel):
+    only_mapped_channels: bool = True
+    use_epg_channel_number: bool = True
+    use_epg_channel_name: bool = True
+    use_epg_logo: bool = True
+    epg_name_style: str = "clean"
+    auto_match_on_import: bool = True
+
+
 # ----- Authenticated Management API -----
 
 
@@ -77,6 +86,20 @@ def m3u_summary():
         "summary": get_combined_summary(),
         "sources": get_db().list_m3u_sources(),
     }
+
+
+@api_router.get("/output-config")
+def get_output_config():
+    return get_db().get_m3u_output_config()
+
+
+@api_router.put("/output-config")
+def put_output_config(payload: M3uOutputConfigRequest):
+    try:
+        cfg = get_db().save_m3u_output_config(payload.model_dump())
+        return {"output_config": cfg, "summary": get_combined_summary()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @api_router.get("/sources")

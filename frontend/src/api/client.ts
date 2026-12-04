@@ -14,6 +14,7 @@ import type {
   LogTailResponse,
   M3uChannel,
   M3uCombinedSummary,
+  M3uOutputConfig,
   M3uSource,
   ProfileConfigResponse,
   ProfileDashboard,
@@ -316,12 +317,20 @@ export const api = {
   getM3uSummary: () =>
     request<{ summary: M3uCombinedSummary; sources: M3uSource[] }>('/api/m3u/summary'),
   addM3uUrlSource: (payload: { id: string; name: string; url: string }) =>
-    request<{ source: M3uSource; sync: { total: number; added: number; updated: number; removed: number } }>(
+    request<{
+      source: M3uSource;
+      sync: { total: number; added: number; updated: number; removed: number };
+      auto_match?: { matched: number; already_mapped: number; unmatched: number } | null;
+    }>(
       '/api/m3u/sources/url',
       { method: 'POST', body: JSON.stringify(payload) }
     ),
   addM3uPasteSource: (payload: { id: string; name: string; content: string }) =>
-    request<{ source: M3uSource; sync: { total: number; added: number; updated: number; removed: number } }>(
+    request<{
+      source: M3uSource;
+      sync: { total: number; added: number; updated: number; removed: number };
+      auto_match?: { matched: number; already_mapped: number; unmatched: number } | null;
+    }>(
       '/api/m3u/sources/paste',
       { method: 'POST', body: JSON.stringify(payload) }
     ),
@@ -342,6 +351,7 @@ export const api = {
     return res.json() as Promise<{
       source: M3uSource;
       sync: { total: number; added: number; updated: number; removed: number };
+      auto_match?: { matched: number; already_mapped: number; unmatched: number } | null;
     }>;
   },
   updateM3uSource: (sourceId: string, payload: { name?: string; url?: string; enabled?: boolean }) =>
@@ -350,7 +360,11 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   refreshM3uSource: (sourceId: string) =>
-    request<{ source: M3uSource; sync: { total: number; added: number; updated: number; removed: number } }>(
+    request<{
+      source: M3uSource;
+      sync: { total: number; added: number; updated: number; removed: number };
+      auto_match?: { matched: number; already_mapped: number; unmatched: number } | null;
+    }>(
       `/api/m3u/sources/${encodeURIComponent(sourceId)}/refresh`,
       { method: 'POST' }
     ),
@@ -417,6 +431,12 @@ export const api = {
       summary: M3uCombinedSummary;
     }>('/api/m3u/auto-match', { method: 'POST', body: JSON.stringify(payload) }),
   getEpgCatalog: () => request<{ profiles: EpgCatalogProfile[] }>('/api/m3u/epg-catalog'),
+  getM3uOutputConfig: () => request<M3uOutputConfig>('/api/m3u/output-config'),
+  saveM3uOutputConfig: (payload: M3uOutputConfig) =>
+    request<{ output_config: M3uOutputConfig; summary: M3uCombinedSummary }>(
+      '/api/m3u/output-config',
+      { method: 'PUT', body: JSON.stringify(payload) }
+    ),
 
   // Xtream Codes config
   getXtreamConfig: () => request<XtreamConfig>('/api/xtream/config'),

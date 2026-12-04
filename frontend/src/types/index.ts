@@ -317,13 +317,24 @@ export interface M3uChannel {
   updated_at: string;
 }
 
+export interface M3uOutputConfig {
+  only_mapped_channels: boolean;
+  use_epg_channel_number: boolean;
+  use_epg_channel_name: boolean;
+  use_epg_logo: boolean;
+  epg_name_style: 'clean' | 'primary' | 'callsign';
+  auto_match_on_import: boolean;
+}
+
 export interface M3uCombinedSummary {
   sources_count: number;
   enabled_sources_count: number;
   enabled_channels_count: number;
   mapped_channels_count: number;
   unmapped_channels_count: number;
+  output_channels_count?: number;
   linked_profiles: string[];
+  output_config?: M3uOutputConfig;
 }
 
 export interface EpgCatalogProfile {

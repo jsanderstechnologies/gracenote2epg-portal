@@ -101,6 +101,7 @@ def export_portal_backup(profile_id: Optional[str] = None) -> Dict[str, Any]:
         "profiles": exported_profiles,
         "m3u_sources": exported_m3u,
         "xtream": db.get_xtream_config() if not profile_id else None,
+        "m3u_output": db.get_m3u_output_config() if not profile_id else None,
     }
 
 
@@ -205,6 +206,7 @@ def parse_and_validate_backup(raw_bytes: bytes) -> Dict[str, Any]:
         "profiles": validated_profiles,
         "m3u_sources": raw_m3u,
         "xtream": payload.get("xtream") if isinstance(payload.get("xtream"), dict) else None,
+        "m3u_output": payload.get("m3u_output") if isinstance(payload.get("m3u_output"), dict) else None,
     }
 
 
@@ -350,6 +352,13 @@ def restore_portal_backup(raw_bytes: bytes, mode: str = "merge") -> Dict[str, An
                 password=str(xtream_data["password"]),
                 stream_mode=str(xtream_data.get("stream_mode") or "redirect"),
             )
+        except ValueError:
+            pass
+
+    m3u_out_data = parsed.get("m3u_output")
+    if isinstance(m3u_out_data, dict):
+        try:
+            db.save_m3u_output_config(m3u_out_data)
         except ValueError:
             pass
 

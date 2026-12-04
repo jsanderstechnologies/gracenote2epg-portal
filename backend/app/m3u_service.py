@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import re
 import threading
 import xml.etree.ElementTree as ET
@@ -21,9 +22,14 @@ from .xmltv_service import browse_xmltv_channels
 SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 ATTR_RE = re.compile(r'([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s,]+))')
 NOISE_WORDS_RE = re.compile(
-    r"\b(hd|sd|fhd|uhd|4k|hdtv|dt|tv|east|west|us|usa|ca|can|uk|live|backup|hevc|60fps)\b",
+    r"\b(hd|sd|fhd|uhd|4k|hdtv|dt|tv|east|west|us|usa|ca|can|uk|live|backup|hevc|60fps|vip|raw)\b",
     re.IGNORECASE,
 )
+COUNTRY_PREFIX_RE = re.compile(
+    r"^\s*(?:\[[A-Z]{2,3}\]|[A-Z]{2,3}\s*[:|\-–])\s*",
+    re.IGNORECASE,
+)
+CALLSIGN_SUFFIX_RE = re.compile(r"(hdp|hd|dt|tv|sd)$", re.IGNORECASE)
 
 M3U_FETCH_HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; Gracenote2EPG-Portal/1.4)",
@@ -192,8 +198,11 @@ def create_or_update_m3u_source(
         enabled=True,
     )
     sync_stats = db.sync_m3u_channels(clean_id, parsed)
+    auto_match_result = None
+    if db.get_m3u_output_config().get("auto_match_on_import", True):
+        auto_match_result = auto_match_m3u_channels(source_id=clean_id)
     source = db.get_m3u_source(clean_id)
-    return {"source": source, "sync": sync_stats}
+    return {"source": source, "sync": sync_stats, "auto_match": auto_match_result}
 
 
 def refresh_m3u_source(source_id: str) -> Dict[str, Any]:
@@ -207,7 +216,14 @@ def refresh_m3u_source(source_id: str) -> Dict[str, Any]:
     parsed = parse_m3u_content(text)
     _m3u_file_path(source_id).write_text(text, encoding="utf-8")
     sync_stats = db.sync_m3u_channels(source_id, parsed)
-    return {"source": db.get_m3u_source(source_id), "sync": sync_stats}
+    auto_match_result = None
+    if db.get_m3u_output_config().get("auto_match_on_import", True):
+        auto_match_result = auto_match_m3u_channels(source_id=source_id)
+    return {
+        "source": db.get_m3u_source(source_id),
+        "sync": sync_stats,
+        "auto_match": auto_match_result,
+    }
 
 
 def delete_m3u_source(source_id: str) -> None:
@@ -239,9 +255,24 @@ def get_all_epg_catalog() -> Dict[str, Any]:
 
 
 def _norm_token(text: str) -> str:
-    s = (text or "").lower().strip()
-    s = NOISE_WORDS_RE.sub(" ", s)
+    s = COUNTRY_PREFIX_RE.sub("", (text or "").strip())
+    s = NOISE_WORDS_RE.sub(" ", s.lower())
     return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def _callsign_variants(call_sign: str) -> List[str]:
+    """Generate clean lookup tokens for Gracenote callsigns (e.g. ESPNHD -> espnhd, espn)."""
+    raw = re.sub(r"[^a-z0-9]+", "", (call_sign or "").lower())
+    if not raw:
+        return []
+    out = [raw]
+    stripped = CALLSIGN_SUFFIX_RE.sub("", raw)
+    if stripped and len(stripped) >= 2 and stripped != raw:
+        out.append(stripped)
+    norm = _norm_token(call_sign)
+    if norm and len(norm) >= 2 and norm not in out:
+        out.append(norm)
+    return out
 
 
 def _norm_chno(val: str) -> str:
@@ -283,14 +314,23 @@ def auto_match_m3u_channels(
             by_exact_id.setdefault(cid.lower(), target)
             by_exact_id.setdefault(sid.lower(), target)
 
-            cs_norm = _norm_token(ch.get("call_sign", ""))
-            if cs_norm and len(cs_norm) >= 2:
-                by_callsign.setdefault(cs_norm, target)
+            for cs_tok in _callsign_variants(ch.get("call_sign", "")):
+                if len(cs_tok) >= 2:
+                    by_callsign.setdefault(cs_tok, target)
 
             for dn in ch.get("display_names", []):
-                dn_norm = _norm_token(dn)
-                if dn_norm and len(dn_norm) >= 2:
-                    by_name.setdefault(dn_norm, target)
+                # Skip bare channel number display-names from name index
+                if dn.replace(".", "", 1).isdigit():
+                    continue
+                for tok in _callsign_variants(dn):
+                    if len(tok) >= 2:
+                        by_name.setdefault(tok, target)
+                # Also index without leading channel number (e.g. "5.1 KGTV" -> "kgtv")
+                no_num = re.sub(r"^\s*\d+(?:\.\d+)?\s+", "", dn).strip()
+                if no_num and no_num != dn:
+                    for tok in _callsign_variants(no_num):
+                        if len(tok) >= 2:
+                            by_name.setdefault(tok, target)
 
             chno = _norm_chno(ch.get("channel_number", ""))
             if chno:
@@ -313,17 +353,38 @@ def auto_match_m3u_channels(
         if tid:
             found = by_exact_id.get(tid) or by_exact_id.get(tid.split(".")[0])
 
-        # 2. Normalized display name / tvg-name against EPG callsign or display name
+        # 2. Normalized display name / tvg-name / tvg-id against EPG callsign or display name
         if not found:
-            for candidate in (ch.get("custom_name"), ch.get("name"), ch.get("tvg_name"), ch.get("tvg_id")):
-                tok = _norm_token(candidate or "")
-                if not tok or len(tok) < 2:
+            for candidate in (
+                ch.get("custom_name"),
+                ch.get("name"),
+                ch.get("tvg_name"),
+                ch.get("tvg_id"),
+            ):
+                if not candidate:
                     continue
-                if tok in by_callsign:
-                    found = by_callsign[tok]
-                    break
-                if tok in by_name:
-                    found = by_name[tok]
+                # Try both full normalized token and without leading channel number
+                cands = [candidate]
+                no_num = re.sub(r"^\s*\d+(?:\.\d+)?\s+", "", candidate).strip()
+                if no_num and no_num != candidate:
+                    cands.append(no_num)
+                # Also extract parenthesized callsign e.g. "CBS 2 (WCBS)" -> "WCBS"
+                for paren in re.findall(r"\(([^)]+)\)", candidate):
+                    cands.append(paren)
+
+                for c_str in cands:
+                    for tok in _callsign_variants(c_str):
+                        if len(tok) < 2:
+                            continue
+                        if tok in by_callsign:
+                            found = by_callsign[tok]
+                            break
+                        if tok in by_name:
+                            found = by_name[tok]
+                            break
+                    if found:
+                        break
+                if found:
                     break
 
         # 3. Optional channel number match (e.g. OTA HDHomeRun -> OTA lineup)
@@ -369,13 +430,125 @@ def _escape_m3u_attr(value: str) -> str:
     return (value or "").replace('"', "'").replace("\r", " ").replace("\n", " ").strip()
 
 
-def _epg_icon_lookup(profile_ids: set[str]) -> Dict[Tuple[str, str], str]:
-    icons: Dict[Tuple[str, str], str] = {}
+def _epg_meta_lookup(profile_ids: set[str]) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    meta: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for pid in profile_ids:
         for ch in browse_xmltv_channels(pid):
-            if ch.get("icon"):
-                icons[(pid, ch["channel_id"])] = ch["icon"]
-    return icons
+            meta[(pid, ch["channel_id"])] = ch
+    return meta
+
+
+def format_epg_channel_name(epg_meta: Dict[str, Any], style: str = "clean") -> str:
+    """Derive a clean display name from EPG channel metadata."""
+    primary = (epg_meta.get("primary_name") or "").strip()
+    call_sign = (epg_meta.get("call_sign") or "").strip()
+    ch_num = (epg_meta.get("channel_number") or "").strip()
+    display_names = [d.strip() for d in (epg_meta.get("display_names") or []) if d and d.strip()]
+
+    if style == "primary":
+        return primary or call_sign or epg_meta.get("channel_id", "")
+    if style == "callsign":
+        return call_sign or primary or epg_meta.get("channel_id", "")
+
+    # "clean": remove duplicate leading channel number; include affiliate if distinct
+    base = call_sign
+    if not base and primary:
+        base = re.sub(rf"^{re.escape(ch_num)}\s+", "", primary).strip() if ch_num else primary
+    if not base:
+        base = primary or epg_meta.get("channel_id", "")
+
+    # Look for affiliate name (gracenote2epg writes [num+callsign, affiliate, callsign, num])
+    affiliate = ""
+    for dn in display_names:
+        if dn == ch_num or dn == primary or dn.lower() == base.lower():
+            continue
+        if dn.replace(".", "", 1).isdigit():
+            continue
+        affiliate = dn
+        break
+
+    if affiliate and affiliate.lower() not in base.lower() and base.lower() not in affiliate.lower():
+        return f"{base} ({affiliate})"
+    return base
+
+
+def resolve_output_channels() -> List[Dict[str, Any]]:
+    """Return enabled M3U channels filtered & enriched according to M3U Output Settings.
+
+    - When `only_mapped_channels` is True (default), ONLY channels matched to an
+      existing channel in their linked EPG profile's xmltv.xml are included.
+    - When `use_epg_channel_number` / `use_epg_channel_name` / `use_epg_logo`
+      are True (default), EPG metadata populates the output channel number, name,
+      and logo unless the user entered an explicit manual override on the channel.
+    """
+    db = get_db()
+    out_cfg = db.get_m3u_output_config()
+    raw_channels = db.list_m3u_channels(only_enabled_sources=True, only_enabled_channels=True)
+
+    referenced_profiles = {
+        c["epg_profile_id"] for c in raw_channels if c.get("epg_profile_id") and c.get("epg_channel_id")
+    }
+    epg_map = _epg_meta_lookup(referenced_profiles)
+
+    resolved: List[Dict[str, Any]] = []
+    for ch in raw_channels:
+        pid = ch.get("epg_profile_id")
+        epg_cid = (ch.get("epg_channel_id") or "").strip()
+        epg_meta = epg_map.get((pid, epg_cid)) if (pid and epg_cid) else None
+
+        if out_cfg["only_mapped_channels"] and epg_meta is None:
+            continue
+
+        tvg_id = combined_channel_id(pid, epg_cid) if (pid and epg_cid and epg_meta is not None) else (
+            combined_channel_id(pid, epg_cid) if (pid and epg_cid) else (ch.get("tvg_id") or "")
+        )
+
+        # Effective channel number: manual override > EPG chno (if enabled) > M3U chno
+        if (ch.get("custom_chno") or "").strip():
+            eff_chno = ch["custom_chno"].strip()
+        elif out_cfg["use_epg_channel_number"] and epg_meta and epg_meta.get("channel_number"):
+            eff_chno = str(epg_meta["channel_number"]).strip()
+        else:
+            eff_chno = (ch.get("tvg_chno") or "").strip()
+
+        # Effective channel name: manual override > EPG name (if enabled) > M3U name
+        if (ch.get("custom_name") or "").strip():
+            eff_name = ch["custom_name"].strip()
+        elif out_cfg["use_epg_channel_name"] and epg_meta:
+            eff_name = format_epg_channel_name(epg_meta, style=out_cfg["epg_name_style"])
+        else:
+            eff_name = (ch.get("name") or f"Channel {ch['id']}").strip()
+
+        # Effective logo: manual override > EPG icon (if enabled) > M3U logo
+        if (ch.get("custom_logo") or "").strip():
+            eff_logo = ch["custom_logo"].strip()
+        elif out_cfg["use_epg_logo"] and epg_meta and epg_meta.get("icon"):
+            eff_logo = str(epg_meta["icon"]).strip()
+        else:
+            eff_logo = (ch.get("tvg_logo") or (epg_meta.get("icon") if epg_meta else "") or "").strip()
+
+        eff_group = (
+            ch.get("custom_group") or ch.get("group_title") or ch.get("source_name") or "Uncategorized"
+        ).strip()
+
+        item = dict(ch)
+        item["effective_tvg_id"] = tvg_id
+        item["effective_chno"] = eff_chno
+        item["effective_name"] = eff_name
+        item["effective_logo"] = eff_logo
+        item["effective_group"] = eff_group
+        item["epg_meta"] = epg_meta
+        resolved.append(item)
+
+    def _sort_resolved(c: Dict[str, Any]):
+        chno = c.get("effective_chno") or ""
+        try:
+            return (0, float(chno), c.get("effective_name", "").lower(), c.get("id", 0))
+        except ValueError:
+            return (1, 0.0, c.get("effective_name", "").lower(), c.get("id", 0))
+
+    resolved.sort(key=_sort_resolved)
+    return resolved
 
 
 def get_combined_summary() -> Dict[str, Any]:
@@ -385,6 +558,7 @@ def get_combined_summary() -> Dict[str, Any]:
     mapped_channels = [
         c for c in enabled_channels if c.get("epg_profile_id") and c.get("epg_channel_id")
     ]
+    output_channels = resolve_output_channels()
     linked_profiles = sorted({c["epg_profile_id"] for c in mapped_channels if c.get("epg_profile_id")})
     return {
         "sources_count": len(sources),
@@ -392,35 +566,29 @@ def get_combined_summary() -> Dict[str, Any]:
         "enabled_channels_count": len(enabled_channels),
         "mapped_channels_count": len(mapped_channels),
         "unmapped_channels_count": len(enabled_channels) - len(mapped_channels),
+        "output_channels_count": len(output_channels),
         "linked_profiles": linked_profiles,
+        "output_config": db.get_m3u_output_config(),
     }
 
 
 def generate_combined_m3u(epg_url: str = "") -> str:
-    """Build custom combined M3U playlist from all enabled M3U sources & channels."""
-    db = get_db()
-    channels = _sort_m3u_output_channels(
-        db.list_m3u_channels(only_enabled_sources=True, only_enabled_channels=True)
-    )
-    mapped_profiles = {
-        c["epg_profile_id"] for c in channels if c.get("epg_profile_id") and c.get("epg_channel_id")
-    }
-    epg_icons = _epg_icon_lookup(mapped_profiles)
+    """Build custom combined M3U playlist using resolved EPG filtering & metadata."""
+    channels = resolve_output_channels()
 
-    header = f'#EXTM3U url-tvg="{_escape_m3u_attr(epg_url)}" x-tvg-url="{_escape_m3u_attr(epg_url)}"' if epg_url else "#EXTM3U"
+    header = (
+        f'#EXTM3U url-tvg="{_escape_m3u_attr(epg_url)}" x-tvg-url="{_escape_m3u_attr(epg_url)}"'
+        if epg_url
+        else "#EXTM3U"
+    )
     lines = [header]
 
     for ch in channels:
-        pid = ch.get("epg_profile_id")
-        epg_cid = (ch.get("epg_channel_id") or "").strip()
-        tvg_id = combined_channel_id(pid, epg_cid) if (pid and epg_cid) else (ch.get("tvg_id") or "")
-
-        name = (ch.get("custom_name") or ch.get("name") or "").strip()
-        chno = (ch.get("custom_chno") or ch.get("tvg_chno") or "").strip()
-        group = (ch.get("custom_group") or ch.get("group_title") or ch.get("source_name") or "").strip()
-        logo = (ch.get("custom_logo") or ch.get("tvg_logo") or "").strip()
-        if not logo and pid and epg_cid:
-            logo = epg_icons.get((pid, epg_cid), "")
+        tvg_id = ch["effective_tvg_id"]
+        name = ch["effective_name"]
+        chno = ch["effective_chno"]
+        group = ch["effective_group"]
+        logo = ch["effective_logo"]
 
         attr_parts = []
         if tvg_id:
@@ -452,7 +620,11 @@ _COMBINED_XMLTV_LOCK = threading.Lock()
 def _combined_xmltv_fingerprint(scope: str, mapped_channels: List[Dict[str, Any]], use_all: bool) -> str:
     """Compute a fast cache key from involved xmltv.xml mtime/sizes + M3U mapping state."""
     db = get_db()
-    parts: List[str] = [scope, "all" if use_all else "mapped"]
+    parts: List[str] = [
+        scope,
+        "all" if use_all else "mapped",
+        json.dumps(db.get_m3u_output_config(), sort_keys=True),
+    ]
     if use_all:
         profile_ids = [p["id"] for p in db.list_profiles()]
     else:
@@ -481,12 +653,17 @@ def generate_combined_xmltv(scope: str = "mapped") -> bytes:
     repeated client refreshes complete in milliseconds.
     """
     db = get_db()
+    out_cfg = db.get_m3u_output_config()
     enabled_channels = db.list_m3u_channels(only_enabled_sources=True, only_enabled_channels=True)
     mapped_channels = [
         c for c in enabled_channels if c.get("epg_profile_id") and c.get("epg_channel_id")
     ]
 
-    use_all = scope == "all" or len(mapped_channels) == 0
+    use_all = (
+        scope == "all"
+        or len(enabled_channels) == 0
+        or (not out_cfg["only_mapped_channels"] and len(mapped_channels) == 0)
+    )
     cache_key = "all" if use_all else "mapped"
     fp = _combined_xmltv_fingerprint(scope, mapped_channels, use_all)
 

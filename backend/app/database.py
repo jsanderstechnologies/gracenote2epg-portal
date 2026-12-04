@@ -761,6 +761,58 @@ class Database:
         self.set_kv("xtream_config", json.dumps(cfg))
         return cfg
 
+    def get_m3u_output_config(self) -> Dict[str, Any]:
+        raw = self.get_kv("m3u_output_config")
+        defaults = {
+            "only_mapped_channels": True,
+            "use_epg_channel_number": True,
+            "use_epg_channel_name": True,
+            "use_epg_logo": True,
+            "epg_name_style": "clean",  # clean | primary | callsign
+            "auto_match_on_import": True,
+        }
+        if raw:
+            try:
+                data = json.loads(raw)
+                style = data.get("epg_name_style")
+                if style not in ("clean", "primary", "callsign"):
+                    style = "clean"
+                return {
+                    "only_mapped_channels": bool(data.get("only_mapped_channels", True)),
+                    "use_epg_channel_number": bool(data.get("use_epg_channel_number", True)),
+                    "use_epg_channel_name": bool(data.get("use_epg_channel_name", True)),
+                    "use_epg_logo": bool(data.get("use_epg_logo", True)),
+                    "epg_name_style": style,
+                    "auto_match_on_import": bool(data.get("auto_match_on_import", True)),
+                }
+            except json.JSONDecodeError:
+                pass
+        return defaults
+
+    def save_m3u_output_config(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        cur = self.get_m3u_output_config()
+        style = updates.get("epg_name_style", cur["epg_name_style"])
+        if style not in ("clean", "primary", "callsign"):
+            raise ValueError("epg_name_style must be 'clean', 'primary', or 'callsign'")
+        cfg = {
+            "only_mapped_channels": bool(
+                updates.get("only_mapped_channels", cur["only_mapped_channels"])
+            ),
+            "use_epg_channel_number": bool(
+                updates.get("use_epg_channel_number", cur["use_epg_channel_number"])
+            ),
+            "use_epg_channel_name": bool(
+                updates.get("use_epg_channel_name", cur["use_epg_channel_name"])
+            ),
+            "use_epg_logo": bool(updates.get("use_epg_logo", cur["use_epg_logo"])),
+            "epg_name_style": style,
+            "auto_match_on_import": bool(
+                updates.get("auto_match_on_import", cur["auto_match_on_import"])
+            ),
+        }
+        self.set_kv("m3u_output_config", json.dumps(cfg))
+        return cfg
+
 
 _db: Optional[Database] = None
 
