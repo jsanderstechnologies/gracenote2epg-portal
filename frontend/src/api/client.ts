@@ -319,7 +319,7 @@ export const api = {
   // M3U & Multi-Profile Mapping
   getM3uSummary: () =>
     request<{ summary: M3uCombinedSummary; sources: M3uSource[] }>('/api/m3u/summary'),
-  addM3uUrlSource: (payload: { id: string; name: string; url: string }) =>
+  addM3uUrlSource: (payload: { id: string; name: string; url: string; auto_match?: boolean }) =>
     request<{
       source: M3uSource;
       sync: { total: number; added: number; updated: number; removed: number };
@@ -328,7 +328,7 @@ export const api = {
       '/api/m3u/sources/url',
       { method: 'POST', body: JSON.stringify(payload) }
     ),
-  addM3uPasteSource: (payload: { id: string; name: string; content: string }) =>
+  addM3uPasteSource: (payload: { id: string; name: string; content: string; auto_match?: boolean }) =>
     request<{
       source: M3uSource;
       sync: { total: number; added: number; updated: number; removed: number };
@@ -337,11 +337,14 @@ export const api = {
       '/api/m3u/sources/paste',
       { method: 'POST', body: JSON.stringify(payload) }
     ),
-  uploadM3uSource: async (id: string, name: string, file: File) => {
+  uploadM3uSource: async (id: string, name: string, file: File, autoMatch?: boolean) => {
     const fd = new FormData();
     fd.append('id', id);
     fd.append('name', name);
     fd.append('file', file);
+    if (autoMatch !== undefined) {
+      fd.append('auto_match', String(autoMatch));
+    }
     const res = await fetch('/api/m3u/sources/upload', {
       method: 'POST',
       credentials: 'include',
@@ -362,7 +365,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  addStalkerSource: (payload: StalkerSourceConfig & { id: string; name: string }) =>
+  addStalkerSource: (payload: StalkerSourceConfig & { id: string; name: string; auto_match?: boolean }) =>
     request<{
       source: M3uSource;
       sync: { total: number; added: number; updated: number; removed: number };
@@ -452,6 +455,7 @@ export const api = {
   autoMatchM3u: (payload: {
     source_id?: string | null;
     profile_ids?: string[];
+    groups?: string[];
     match_by_number?: boolean;
     overwrite_existing?: boolean;
   }) =>
@@ -460,6 +464,7 @@ export const api = {
       already_mapped: number;
       unmatched: number;
       total_scanned: number;
+      enabled_groups_scanned?: number;
       summary: M3uCombinedSummary;
     }>('/api/m3u/auto-match', { method: 'POST', body: JSON.stringify(payload) }),
   getEpgCatalog: () => request<{ profiles: EpgCatalogProfile[] }>('/api/m3u/epg-catalog'),

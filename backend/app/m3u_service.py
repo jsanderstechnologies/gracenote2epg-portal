@@ -182,6 +182,7 @@ def create_or_update_m3u_source(
     source_type: str,
     url: str = "",
     raw_content: Optional[str] = None,
+    auto_match: Optional[bool] = None,
 ) -> Dict[str, Any]:
     clean_id = validate_source_id(source_id)
     if source_type == "url":
@@ -206,9 +207,12 @@ def create_or_update_m3u_source(
         source_config=preserved_cfg,
     )
     sync_stats = db.sync_m3u_channels(clean_id, parsed)
-    auto_match_result = None
-    if db.get_m3u_output_config().get("auto_match_on_import", True):
-        auto_match_result = auto_match_m3u_channels(source_id=clean_id)
+    should_auto_match = (
+        db.get_m3u_output_config().get("auto_match_on_import", True)
+        if auto_match is None
+        else bool(auto_match)
+    )
+    auto_match_result = auto_match_m3u_channels(source_id=clean_id) if should_auto_match else None
     source = db.get_m3u_source(clean_id)
     return {"source": source, "sync": sync_stats, "auto_match": auto_match_result}
 
@@ -217,8 +221,9 @@ def create_or_update_stalker_source(
     source_id: str,
     name: str,
     stalker_config: Dict[str, Any],
+    auto_match: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Connect to a Stalker / Ministra portal, fetch channels, save source, and auto-match EPG."""
+    """Connect to a Stalker / Ministra portal, fetch channels, save source, and optionally auto-match EPG."""
     clean_id = validate_source_id(source_id)
     cfg = normalize_stalker_config(stalker_config)
 
@@ -243,9 +248,12 @@ def create_or_update_stalker_source(
     )
     invalidate_stalker_token(clean_id)
     sync_stats = db.sync_m3u_channels(clean_id, parsed)
-    auto_match_result = None
-    if db.get_m3u_output_config().get("auto_match_on_import", True):
-        auto_match_result = auto_match_m3u_channels(source_id=clean_id)
+    should_auto_match = (
+        db.get_m3u_output_config().get("auto_match_on_import", True)
+        if auto_match is None
+        else bool(auto_match)
+    )
+    auto_match_result = auto_match_m3u_channels(source_id=clean_id) if should_auto_match else None
     source = db.get_m3u_source(clean_id)
     return {
         "source": source,
@@ -365,8 +373,9 @@ def auto_match_m3u_channels(
     profile_ids: Optional[List[str]] = None,
     match_by_number: bool = True,
     overwrite_existing: bool = False,
+    groups: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Automatically match M3U channels against EPG channels from one or more profiles."""
+    """Automatically match enabled M3U/Stalker channels in enabled groups against EPG profiles."""
     db = get_db()
     all_profiles = [p["id"] for p in db.list_profiles()]
     target_profiles = [pid for pid in (profile_ids or all_profiles) if pid in all_profiles]
@@ -407,14 +416,42 @@ def auto_match_m3u_channels(
             if chno:
                 by_chno.setdefault(chno, target)
 
-    channels = db.list_m3u_channels(source_id=source_id)
+    # Track per-source disabled groups so auto-match NEVER matches disabled groups
+    disabled_groups_by_source: Dict[str, set[str]] = {}
+    for src in db.list_m3u_sources():
+        d_list = (src.get("source_config") or {}).get("disabled_groups") or []
+        disabled_groups_by_source[src["id"]] = {
+            str(g).strip() for g in d_list if str(g).strip()
+        }
+
+    group_filter_set = {g.strip() for g in (groups or []) if g and g.strip()}
+
+    # Only scan enabled channels from enabled sources
+    channels = db.list_m3u_channels(
+        source_id=source_id,
+        only_enabled_sources=True,
+        only_enabled_channels=True,
+    )
     matched = 0
     already_mapped = 0
     unmatched = 0
+    total_scanned = 0
+    scanned_groups: set[str] = set()
 
     for ch in channels:
-        if not ch.get("enabled", True):
+        eff_group = (
+            (ch.get("custom_group") or "").strip()
+            or (ch.get("group_title") or "").strip()
+            or "Uncategorized"
+        )
+        if eff_group in disabled_groups_by_source.get(ch["source_id"], set()):
             continue
+        if group_filter_set and eff_group not in group_filter_set:
+            continue
+
+        total_scanned += 1
+        scanned_groups.add(eff_group)
+
         if not overwrite_existing and ch.get("epg_profile_id") and ch.get("epg_channel_id"):
             already_mapped += 1
             continue
@@ -479,7 +516,8 @@ def auto_match_m3u_channels(
         "matched": matched,
         "already_mapped": already_mapped,
         "unmatched": unmatched,
-        "total_scanned": len(channels),
+        "total_scanned": total_scanned,
+        "enabled_groups_scanned": len(scanned_groups),
     }
 
 

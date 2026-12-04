@@ -1213,4 +1213,75 @@ http://iptv.local/espn.ts
     assert ",ESPN" in client.get("/playlist.m3u").text
 
 
+def test_manual_auto_match_only_matches_enabled_groups(client):
+    """Import without auto-match, disable a group, and verify manual Auto-Match skips disabled groups."""
+    assert client.post("/api/profiles", json={"id": "directv", "name": "DirecTV"}).status_code == 201
+    profile_paths("default")["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+    profile_paths("directv")["xmltv_file"].write_text(SAMPLE_XMLTV_SECOND, encoding="utf-8")
+
+    playlist = """#EXTM3U
+#EXTINF:-1 tvg-chno="5.1" group-title="Locals",KGTV HD
+http://iptv.local/kgtv.ts
+#EXTINF:-1 tvg-chno="206" group-title="Sports",ESPN HD
+http://iptv.local/espn.ts
+"""
+    # Import with auto_match=False so user can choose enabled groups first
+    r = client.post(
+        "/api/m3u/sources/paste",
+        json={"id": "manual-iptv", "name": "Manual IPTV", "content": playlist, "auto_match": False},
+    )
+    assert r.status_code == 201
+    assert r.json()["auto_match"] is None
+    assert client.get("/api/m3u/summary").json()["summary"]["mapped_channels_count"] == 0
+
+    # Disable "Sports" group before running manual auto-match
+    assert (
+        client.post(
+            "/api/m3u/groups/toggle",
+            json={"groups": ["Sports"], "enabled": False, "source_id": "manual-iptv"},
+        ).status_code
+        == 200
+    )
+
+    # Manual Auto-Match MUST only scan & match the enabled "Locals" group (skipping "Sports")
+    am = client.post(
+        "/api/m3u/auto-match",
+        json={"source_id": "manual-iptv", "profile_ids": ["default", "directv"], "match_by_number": True},
+    )
+    assert am.status_code == 200
+    data = am.json()
+    assert data["total_scanned"] == 1
+    assert data["enabled_groups_scanned"] == 1
+    assert data["matched"] == 1
+
+    # Verify KGTV is mapped and ESPN (in disabled Sports group) remained unmapped
+    chs = client.get("/api/m3u/channels?source_id=manual-iptv").json()["channels"]
+    kgtv = next(c for c in chs if "KGTV" in c["name"])
+    espn = next(c for c in chs if "ESPN" in c["name"])
+    assert kgtv["epg_profile_id"] == "default"
+    assert espn["epg_profile_id"] is None
+
+    # Now enable Sports and run manual Auto-Match targeting only ["Sports"]
+    assert (
+        client.post(
+            "/api/m3u/groups/toggle",
+            json={"groups": ["Sports"], "enabled": True, "source_id": "manual-iptv"},
+        ).status_code
+        == 200
+    )
+    am2 = client.post(
+        "/api/m3u/auto-match",
+        json={
+            "source_id": "manual-iptv",
+            "profile_ids": ["default", "directv"],
+            "groups": ["Sports"],
+        },
+    )
+    assert am2.status_code == 200
+    assert am2.json()["total_scanned"] == 1
+    assert am2.json()["matched"] == 1
+    assert ",ESPN" in client.get("/playlist.m3u").text
+
+
+
 

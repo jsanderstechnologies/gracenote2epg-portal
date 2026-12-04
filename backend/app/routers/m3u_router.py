@@ -43,12 +43,14 @@ class M3uUrlSourceRequest(BaseModel):
     id: str
     name: str
     url: str
+    auto_match: Optional[bool] = None
 
 
 class M3uPasteSourceRequest(BaseModel):
     id: str
     name: str
     content: str
+    auto_match: Optional[bool] = None
 
 
 class StalkerTestRequest(BaseModel):
@@ -68,6 +70,7 @@ class StalkerTestRequest(BaseModel):
 class StalkerSourceRequest(StalkerTestRequest):
     id: str
     name: str
+    auto_match: Optional[bool] = None
 
 
 class M3uSourceUpdateRequest(BaseModel):
@@ -104,6 +107,7 @@ class M3uGroupsToggleRequest(BaseModel):
 class AutoMatchRequest(BaseModel):
     source_id: Optional[str] = None
     profile_ids: Optional[List[str]] = None
+    groups: Optional[List[str]] = None
     match_by_number: bool = True
     overwrite_existing: bool = False
 
@@ -155,6 +159,7 @@ def add_url_source(payload: M3uUrlSourceRequest):
             name=payload.name,
             source_type="url",
             url=payload.url,
+            auto_match=payload.auto_match,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -170,6 +175,7 @@ def add_paste_source(payload: M3uPasteSourceRequest):
             name=payload.name,
             source_type="upload",
             raw_content=payload.content,
+            auto_match=payload.auto_match,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -180,6 +186,7 @@ async def upload_m3u_source(
     id: str = Form(...),
     name: str = Form(...),
     file: UploadFile = File(...),
+    auto_match: Optional[bool] = Form(default=None),
 ):
     raw = await file.read()
     try:
@@ -189,6 +196,7 @@ async def upload_m3u_source(
             name=name,
             source_type="upload",
             raw_content=text,
+            auto_match=auto_match,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -210,11 +218,12 @@ def test_stalker_source(payload: StalkerTestRequest):
 @api_router.post("/sources/stalker", status_code=201)
 def add_stalker_source(payload: StalkerSourceRequest):
     try:
-        cfg = payload.model_dump(exclude={"id", "name"})
+        cfg = payload.model_dump(exclude={"id", "name", "auto_match"})
         return create_or_update_stalker_source(
             source_id=payload.id,
             name=payload.name,
             stalker_config=cfg,
+            auto_match=payload.auto_match,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -394,6 +403,7 @@ def run_auto_match(payload: AutoMatchRequest):
         profile_ids=payload.profile_ids,
         match_by_number=payload.match_by_number,
         overwrite_existing=payload.overwrite_existing,
+        groups=payload.groups,
     )
     return {**result, "summary": get_combined_summary()}
 

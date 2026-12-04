@@ -156,8 +156,10 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
   // Auto-Match Panel
   const [showAutoMatch, setShowAutoMatch] = useState(false);
   const [selectedProfiles, setSelectedProfiles] = useState<string[]>([]);
+  const [autoMatchGroup, setAutoMatchGroup] = useState('');
   const [matchByNumber, setMatchByNumber] = useState(true);
   const [overwriteExisting, setOverwriteExisting] = useState(false);
+  const [importAutoMatch, setImportAutoMatch] = useState(true);
 
   // EPG Channel Picker Modal
   const [mappingTarget, setMappingTarget] = useState<M3uChannel | null>(null);
@@ -315,6 +317,7 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
 
   const openAddModal = (tab: 'url' | 'upload' | 'paste' | 'stalker' = 'url') => {
     resetAddForm();
+    setImportAutoMatch(outputConfig.auto_match_on_import);
     setAddTab(tab);
     setShowAddModal(true);
   };
@@ -409,22 +412,29 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
             id: slug,
             name: newName.trim() || slug,
             ...cfg,
+            auto_match: importAutoMatch,
           });
         }
       } else if (addTab === 'url') {
-        res = await api.addM3uUrlSource({ id: slug, name: newName.trim() || slug, url: newUrl.trim() });
+        res = await api.addM3uUrlSource({
+          id: slug,
+          name: newName.trim() || slug,
+          url: newUrl.trim(),
+          auto_match: importAutoMatch,
+        });
       } else if (addTab === 'upload') {
         if (!newFile) {
           notify('error', 'Choose an .m3u or .m3u8 file');
           setBusy(false);
           return;
         }
-        res = await api.uploadM3uSource(slug, newName.trim() || slug, newFile);
+        res = await api.uploadM3uSource(slug, newName.trim() || slug, newFile, importAutoMatch);
       } else {
         res = await api.addM3uPasteSource({
           id: slug,
           name: newName.trim() || slug,
           content: newPaste,
+          auto_match: importAutoMatch,
         });
       }
       const autoMsg =
@@ -492,24 +502,51 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
     }
   };
 
-  const handleRunAutoMatch = async () => {
-    if (selectedProfiles.length === 0) {
+  const enabledGroupItems = useMemo(
+    () => groupItems.filter((g) => g.enabled),
+    [groupItems]
+  );
+
+  const enabledGroupChannelsCount = useMemo(
+    () => enabledGroupItems.reduce((acc, g) => acc + g.enabled_count, 0),
+    [enabledGroupItems]
+  );
+
+  const handleRunAutoMatch = async (overrideGroups?: string[] | null) => {
+    const profilesToUse =
+      selectedProfiles.length > 0
+        ? selectedProfiles
+        : catalog.filter((p) => p.channel_count > 0).map((p) => p.profile_id);
+    if (profilesToUse.length === 0) {
       notify('error', 'Select at least one EPG profile with generated XMLTV data');
       return;
     }
+    const targetGroups =
+      overrideGroups === null
+        ? undefined
+        : overrideGroups !== undefined
+        ? overrideGroups
+        : autoMatchGroup
+        ? [autoMatchGroup]
+        : undefined;
+
     setBusy(true);
     try {
       const res = await api.autoMatchM3u({
         source_id: sourceFilter || null,
-        profile_ids: selectedProfiles,
+        profile_ids: profilesToUse,
+        groups: targetGroups,
         match_by_number: matchByNumber,
         overwrite_existing: overwriteExisting,
       });
+      const grpSuffix =
+        res.enabled_groups_scanned !== undefined
+          ? ` across ${res.enabled_groups_scanned} enabled group(s)`
+          : '';
       notify(
         'success',
-        `Auto-matched ${res.matched} channel(s) (${res.already_mapped} kept, ${res.unmatched} unmatched)`
+        `Auto-matched ${res.matched} of ${res.total_scanned} enabled channel(s)${grpSuffix} (${res.already_mapped} kept, ${res.unmatched} unmatched)`
       );
-      setShowAutoMatch(false);
       await loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Auto-match failed');
@@ -990,24 +1027,78 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
               ))}
             </div>
           )}
+
+          <div className="pt-2 border-t border-emerald-500/20 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-slate-300">
+              <strong className="text-emerald-300">{enabledGroupItems.length}</strong> of{' '}
+              <strong>{groupItems.length}</strong> group(s) enabled ({enabledGroupChannelsCount} enabled ch)
+            </span>
+            <button
+              type="button"
+              disabled={busy || enabledGroupChannelsCount === 0}
+              onClick={() => handleRunAutoMatch(null)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 px-3.5 py-2 text-xs font-semibold text-slate-950 cursor-pointer"
+            >
+              {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
+              Run Auto-Match on Enabled Groups ({enabledGroupChannelsCount} ch)
+            </button>
+          </div>
         </section>
       )}
 
       {/* Auto-Match Drawer */}
       {showAutoMatch && (
         <section className="rounded-2xl border border-sky-500/40 bg-sky-950/20 p-5 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                <Wand2 className="w-4 h-4 text-sky-400" /> Auto-Match M3U Channels to EPG Profiles
+                <Wand2 className="w-4 h-4 text-sky-400" /> Manual EPG Auto-Match (Enabled Groups Only)
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Matches by exact <code className="font-mono">tvg-id</code>, callsign/name similarity, and optional channel number across the profiles checked below.
+                Matches only enabled channels from enabled groups by <code className="font-mono">tvg-id</code>, callsign/name similarity, and optional channel number across the EPG profiles checked below. Disabled groups are skipped.
               </p>
             </div>
             <button onClick={() => setShowAutoMatch(false)} className="text-slate-400 hover:text-white cursor-pointer">
               <X className="w-4 h-4" />
             </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">Playlist Source Scope</label>
+              <select
+                value={sourceFilter}
+                onChange={(e) => {
+                  setSourceFilter(e.target.value);
+                  setAutoMatchGroup('');
+                }}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+              >
+                <option value="">All Enabled Sources ({sources.filter((s) => s.enabled).length})</option>
+                {sources.map((s) => (
+                  <option key={s.id} value={s.id} disabled={!s.enabled}>
+                    {s.name} ({s.source_type.toUpperCase()}){!s.enabled ? ' — disabled' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">Enabled Group Scope</label>
+              <select
+                value={autoMatchGroup}
+                onChange={(e) => setAutoMatchGroup(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+              >
+                <option value="">
+                  All Enabled Groups ({enabledGroupItems.length} groups · {enabledGroupChannelsCount} ch)
+                </option>
+                {enabledGroupItems.map((g) => (
+                  <option key={g.group} value={g.group}>
+                    {g.group} ({g.enabled_count} ch)
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           <div className="flex flex-wrap gap-2">
@@ -1063,12 +1154,17 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
               </label>
             </div>
             <button
-              onClick={handleRunAutoMatch}
-              disabled={busy}
+              onClick={() => handleRunAutoMatch()}
+              disabled={busy || enabledGroupChannelsCount === 0}
               className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-slate-950 cursor-pointer"
             >
               {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
-              Run Auto-Match{sourceFilter ? ` (${sourceFilter})` : ' (All Sources)'}
+              Run Auto-Match
+              {autoMatchGroup
+                ? ` (${autoMatchGroup})`
+                : sourceFilter
+                ? ` (${sourceFilter})`
+                : ` (${enabledGroupItems.length} Enabled Groups)`}
             </button>
           </div>
         </section>
@@ -1773,6 +1869,23 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                     </div>
                   )}
                 </div>
+              )}
+
+              {!editingStalkerId && (
+                <label className="flex items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-950/60 px-3.5 py-2.5 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={importAutoMatch}
+                    onChange={(e) => setImportAutoMatch(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-600 bg-slate-900 text-sky-500 cursor-pointer"
+                  />
+                  <span>
+                    <span className="font-medium text-white">Auto-match EPG on import</span>
+                    <span className="block text-[11px] text-slate-400">
+                      Uncheck if you want to pick which groups are enabled first, then run Auto-Match manually.
+                    </span>
+                  </span>
+                </label>
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
