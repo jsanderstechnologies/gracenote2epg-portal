@@ -20,7 +20,11 @@ import {
   Unlink,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   SlidersHorizontal,
+  Tv,
+  PlugZap,
 } from 'lucide-react';
 import { api, copyToClipboard, formatDateTime } from '../api/client';
 import { XtreamCard } from '../components/XtreamCard';
@@ -31,6 +35,8 @@ import type {
   M3uCombinedSummary,
   M3uOutputConfig,
   M3uSource,
+  StalkerSourceConfig,
+  StalkerTestResult,
 } from '../types';
 
 const DEFAULT_OUTPUT_CONFIG: M3uOutputConfig = {
@@ -105,15 +111,38 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
   // Copy feedback
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Add Source Modal
+  // Add / Edit Source Modal
   const [showAddModal, setShowAddModal] = useState(false);
-  const [addTab, setAddTab] = useState<'url' | 'upload' | 'paste'>('url');
+  const [addTab, setAddTab] = useState<'url' | 'upload' | 'paste' | 'stalker'>('url');
+  const [editingStalkerId, setEditingStalkerId] = useState<string | null>(null);
   const [newId, setNewId] = useState('');
   const [newName, setNewName] = useState('');
   const [newUrl, setNewUrl] = useState('');
   const [newPaste, setNewPaste] = useState('');
   const [newFile, setNewFile] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Stalker Emulator Form State
+  const [stalkerPortalUrl, setStalkerPortalUrl] = useState('');
+  const [stalkerMac, setStalkerMac] = useState('00:1A:79:');
+  const [stalkerUser, setStalkerUser] = useState('');
+  const [stalkerPass, setStalkerPass] = useState('');
+  const [stalkerStbType, setStalkerStbType] = useState('MAG250');
+  const [stalkerTimezone, setStalkerTimezone] = useState(
+    () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Chicago'
+  );
+  const [stalkerStreamMode, setStalkerStreamMode] = useState<'redirect' | 'proxy'>('redirect');
+  const [stalkerSn, setStalkerSn] = useState('');
+  const [stalkerDevId, setStalkerDevId] = useState('');
+  const [stalkerDevId2, setStalkerDevId2] = useState('');
+  const [stalkerSig, setStalkerSig] = useState('');
+  const [showStalkerAdv, setShowStalkerAdv] = useState(false);
+  const [stalkerTesting, setStalkerTesting] = useState(false);
+  const [stalkerTestResult, setStalkerTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    detail?: StalkerTestResult;
+  } | null>(null);
 
   // Auto-Match Panel
   const [showAutoMatch, setShowAutoMatch] = useState(false);
@@ -218,9 +247,100 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
     }
   };
 
+  const resetAddForm = () => {
+    setEditingStalkerId(null);
+    setNewId('');
+    setNewName('');
+    setNewUrl('');
+    setNewPaste('');
+    setNewFile(null);
+    setStalkerPortalUrl('');
+    setStalkerMac('00:1A:79:');
+    setStalkerUser('');
+    setStalkerPass('');
+    setStalkerStbType('MAG250');
+    setStalkerTimezone(Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Chicago');
+    setStalkerStreamMode('redirect');
+    setStalkerSn('');
+    setStalkerDevId('');
+    setStalkerDevId2('');
+    setStalkerSig('');
+    setShowStalkerAdv(false);
+    setStalkerTestResult(null);
+  };
+
+  const openAddModal = (tab: 'url' | 'upload' | 'paste' | 'stalker' = 'url') => {
+    resetAddForm();
+    setAddTab(tab);
+    setShowAddModal(true);
+  };
+
+  const openEditStalkerSource = (src: M3uSource) => {
+    const cfg = src.source_config || {};
+    resetAddForm();
+    setEditingStalkerId(src.id);
+    setAddTab('stalker');
+    setNewId(src.id);
+    setNewName(src.name);
+    setStalkerPortalUrl(cfg.portal_url || src.url || '');
+    setStalkerMac(cfg.mac || '');
+    setStalkerUser(cfg.username || '');
+    setStalkerPass(cfg.password || '');
+    setStalkerStbType(cfg.stb_type || 'MAG250');
+    setStalkerTimezone(cfg.timezone || 'America/Chicago');
+    setStalkerStreamMode(cfg.stream_mode === 'proxy' ? 'proxy' : 'redirect');
+    setStalkerSn(cfg.serial_number || '');
+    setStalkerDevId(cfg.device_id || '');
+    setStalkerDevId2(cfg.device_id2 || '');
+    setStalkerSig(cfg.signature || '');
+    if (cfg.serial_number || cfg.device_id || cfg.device_id2 || cfg.signature) {
+      setShowStalkerAdv(true);
+    }
+    setShowAddModal(true);
+  };
+
+  const buildStalkerPayload = (): StalkerSourceConfig => ({
+    portal_url: stalkerPortalUrl.trim(),
+    mac: stalkerMac.trim(),
+    username: stalkerUser.trim(),
+    password: stalkerPass,
+    serial_number: stalkerSn.trim(),
+    device_id: stalkerDevId.trim(),
+    device_id2: stalkerDevId2.trim(),
+    signature: stalkerSig.trim(),
+    stb_type: stalkerStbType,
+    timezone: stalkerTimezone.trim() || 'America/Chicago',
+    stream_mode: stalkerStreamMode,
+  });
+
+  const handleTestStalker = async () => {
+    if (!stalkerPortalUrl.trim() || !stalkerMac.trim()) {
+      notify('error', 'Enter a Portal URL and MAC address to test');
+      return;
+    }
+    setStalkerTesting(true);
+    setStalkerTestResult(null);
+    try {
+      const res = await api.testStalkerSource(buildStalkerPayload());
+      const exp = res.account?.expire_date ? ` · Expires: ${res.account.expire_date}` : '';
+      setStalkerTestResult({
+        ok: true,
+        message: `Connected (${res.api_endpoint}) · ${res.genre_count} genre(s)${exp}`,
+        detail: res,
+      });
+    } catch (err) {
+      setStalkerTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Stalker connection test failed',
+      });
+    } finally {
+      setStalkerTesting(false);
+    }
+  };
+
   const handleAddSource = async (e: React.FormEvent) => {
     e.preventDefault();
-    const slug = (newId || newName)
+    const slug = (editingStalkerId || newId || newName)
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9_-]+/g, '-')
@@ -232,7 +352,22 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
     setBusy(true);
     try {
       let res;
-      if (addTab === 'url') {
+      if (addTab === 'stalker') {
+        const cfg = buildStalkerPayload();
+        if (editingStalkerId) {
+          await api.updateM3uSource(editingStalkerId, {
+            name: newName.trim() || editingStalkerId,
+            source_config: cfg,
+          });
+          res = await api.refreshM3uSource(editingStalkerId);
+        } else {
+          res = await api.addStalkerSource({
+            id: slug,
+            name: newName.trim() || slug,
+            ...cfg,
+          });
+        }
+      } else if (addTab === 'url') {
         res = await api.addM3uUrlSource({ id: slug, name: newName.trim() || slug, url: newUrl.trim() });
       } else if (addTab === 'upload') {
         if (!newFile) {
@@ -257,14 +392,10 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
         `Loaded "${res.source.name}" (${res.sync.total} channels: ${res.sync.added} added, ${res.sync.updated} updated${autoMsg})`
       );
       setShowAddModal(false);
-      setNewId('');
-      setNewName('');
-      setNewUrl('');
-      setNewPaste('');
-      setNewFile(null);
+      resetAddForm();
       await loadAll();
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to load M3U source');
+      notify('error', err instanceof Error ? err.message : 'Failed to load playlist source');
     } finally {
       setBusy(false);
     }
@@ -470,7 +601,7 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
         <div>
           <h1 className="text-2xl font-bold text-white tracking-tight">M3U Playlists & EPG Mapping</h1>
           <p className="text-xs text-slate-400 mt-1">
-            Load one or more M3U playlists, map channels to any of your Gracenote EPG profiles, and serve a custom combined M3U + combined XMLTV.
+            Load M3U playlists or Stalker / Ministra portals (MAC + credentials), map channels to your Gracenote EPG profiles, and serve custom combined M3U, XMLTV, and Xtream Codes feeds.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -482,7 +613,13 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
             <Wand2 className="w-4 h-4" /> Auto-Match EPG
           </button>
           <button
-            onClick={() => setShowAddModal(true)}
+            onClick={() => openAddModal('stalker')}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-violet-500/40 bg-violet-500/15 hover:bg-violet-500/25 px-3.5 py-2 text-xs font-semibold text-violet-200 transition cursor-pointer"
+          >
+            <Tv className="w-4 h-4 text-violet-300" /> Add Stalker Portal
+          </button>
+          <button
+            onClick={() => openAddModal('url')}
             className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 px-4 py-2 text-sm font-semibold text-slate-950 transition shadow-lg shadow-sky-500/20 cursor-pointer"
           >
             <Plus className="w-4 h-4" /> Add M3U Playlist
@@ -755,7 +892,13 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="font-semibold text-sm text-white truncate">{src.name}</span>
-                    <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                    <span
+                      className={`text-[10px] font-mono uppercase px-1.5 py-0.5 rounded ${
+                        src.source_type === 'stalker'
+                          ? 'bg-violet-950/70 border border-violet-500/40 text-violet-300'
+                          : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
                       {src.source_type}
                     </span>
                   </div>
@@ -763,6 +906,13 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                     {src.enabled_count}/{src.channel_count} enabled ·{' '}
                     <span className="text-emerald-300">{src.mapped_count} mapped</span>
                   </div>
+                  {src.source_type === 'stalker' && src.source_config?.mac && (
+                    <div className="text-[11px] font-mono text-violet-300/90 truncate mt-0.5">
+                      MAC {src.source_config.mac}
+                      {src.source_config.username ? ` · ${src.source_config.username}` : ''}
+                      {src.source_config.stream_mode === 'proxy' ? ' · proxy' : ''}
+                    </div>
+                  )}
                   {src.url && (
                     <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">{src.url}</div>
                   )}
@@ -780,12 +930,22 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
               <div className="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-800/80">
                 <span>Updated {formatDateTime(src.last_refreshed_at)}</span>
                 <div className="flex items-center gap-1">
-                  {src.source_type === 'url' && (
+                  {src.source_type === 'stalker' && (
+                    <button
+                      onClick={() => openEditStalkerSource(src)}
+                      disabled={busy}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-violet-300 cursor-pointer"
+                      title="Edit Stalker portal MAC & credentials"
+                    >
+                      <Edit3 className="w-3 h-3" /> Creds
+                    </button>
+                  )}
+                  {(src.source_type === 'url' || src.source_type === 'stalker') && (
                     <button
                       onClick={() => handleRefreshSource(src)}
                       disabled={busy}
                       className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 cursor-pointer"
-                      title="Refresh M3U from URL (keeps existing EPG mappings)"
+                      title="Refresh channels from source (keeps existing EPG mappings)"
                     >
                       <RefreshCw className="w-3 h-3" /> Refresh
                     </button>
@@ -813,16 +973,24 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
       ) : sources.length === 0 ? (
         <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-12 text-center space-y-3">
           <ListVideo className="w-10 h-10 text-slate-600 mx-auto" />
-          <div className="text-base font-semibold text-white">No M3U playlists loaded yet</div>
+          <div className="text-base font-semibold text-white">No playlists or Stalker portals loaded yet</div>
           <p className="text-xs text-slate-400 max-w-md mx-auto">
-            Add one or more M3U playlists by URL, file upload, or pasted text. Then match channels to any of your EPG profiles to generate a unified <code className="font-mono">/playlist.m3u</code> and <code className="font-mono">/xmltv/combined.xml</code>.
+            Add an M3U playlist (URL, upload, or paste) or connect a Stalker / Ministra portal using your MAC address and credentials to generate a unified <code className="font-mono">/playlist.m3u</code>, <code className="font-mono">/xmltv/combined.xml</code>, and Xtream Codes feed.
           </p>
-          <button
-            onClick={() => setShowAddModal(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 px-4 py-2 text-sm font-semibold text-slate-950 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" /> Add Your First M3U Playlist
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            <button
+              onClick={() => openAddModal('stalker')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-violet-500/40 bg-violet-500/15 hover:bg-violet-500/25 px-4 py-2 text-sm font-semibold text-violet-200 cursor-pointer"
+            >
+              <Tv className="w-4 h-4 text-violet-300" /> Add Stalker Portal
+            </button>
+            <button
+              onClick={() => openAddModal('url')}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 px-4 py-2 text-sm font-semibold text-slate-950 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" /> Add M3U Playlist
+            </button>
+          </div>
         </div>
       ) : (
         <section className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-hidden">
@@ -1096,38 +1264,60 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
         </section>
       )}
 
-      {/* Add M3U Source Modal */}
+      {/* Add / Edit Playlist or Stalker Source Modal */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-xl rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-white">Add M3U Playlist</h2>
-              <button onClick={() => setShowAddModal(false)} className="text-slate-400 hover:text-white cursor-pointer">
+          <div className="w-full max-w-xl rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+            <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between shrink-0">
+              <h2 className="text-base font-semibold text-white">
+                {editingStalkerId
+                  ? `Edit Stalker Portal (${editingStalkerId})`
+                  : addTab === 'stalker'
+                  ? 'Add Stalker / Ministra Portal'
+                  : 'Add Playlist Source'}
+              </h2>
+              <button
+                onClick={() => {
+                  setShowAddModal(false);
+                  resetAddForm();
+                }}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleAddSource} className="p-6 space-y-4">
-              <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950 p-1 w-full">
-                {[
-                  { id: 'url' as const, label: 'From URL', icon: Link2 },
-                  { id: 'upload' as const, label: 'Upload .m3u', icon: Upload },
-                  { id: 'paste' as const, label: 'Paste Text', icon: FileText },
-                ].map((t) => {
-                  const Icon = t.icon;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => setAddTab(t.id)}
-                      className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition cursor-pointer ${
-                        addTab === t.id ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      <Icon className="w-3.5 h-3.5" /> {t.label}
-                    </button>
-                  );
-                })}
-              </div>
+            <form onSubmit={handleAddSource} className="p-6 space-y-4 overflow-y-auto">
+              {!editingStalkerId && (
+                <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950 p-1 w-full">
+                  {[
+                    { id: 'url' as const, label: 'M3U URL', icon: Link2 },
+                    { id: 'upload' as const, label: 'Upload', icon: Upload },
+                    { id: 'paste' as const, label: 'Paste', icon: FileText },
+                    { id: 'stalker' as const, label: 'Stalker Portal', icon: Tv },
+                  ].map((t) => {
+                    const Icon = t.icon;
+                    const activeClass =
+                      t.id === 'stalker'
+                        ? 'bg-violet-500/20 text-violet-200'
+                        : 'bg-sky-500/20 text-sky-300';
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          setAddTab(t.id);
+                          setStalkerTestResult(null);
+                        }}
+                        className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition cursor-pointer ${
+                          addTab === t.id ? activeClass : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" /> {t.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -1136,7 +1326,11 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                     value={newName}
                     onChange={(e) => setNewName(e.target.value)}
                     required
-                    placeholder="e.g. HDHomeRun OTA or Main IPTV"
+                    placeholder={
+                      addTab === 'stalker'
+                        ? 'e.g. Living Room Stalker'
+                        : 'e.g. HDHomeRun OTA or Main IPTV'
+                    }
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-sky-500 focus:outline-none"
                   />
                 </div>
@@ -1145,8 +1339,9 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                   <input
                     value={newId}
                     onChange={(e) => setNewId(e.target.value)}
+                    disabled={Boolean(editingStalkerId)}
                     placeholder="auto from name"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono text-white focus:border-sky-500 focus:outline-none"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono text-white disabled:opacity-50 focus:border-sky-500 focus:outline-none"
                   />
                 </div>
               </div>
@@ -1191,22 +1386,238 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                 </div>
               )}
 
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowAddModal(false)}
-                  className="rounded-lg border border-slate-700 bg-slate-950 hover:bg-slate-800 px-3.5 py-2 text-xs text-slate-300 cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-slate-950 cursor-pointer"
-                >
-                  {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
-                  Load Playlist
-                </button>
+              {addTab === 'stalker' && (
+                <div className="space-y-3.5">
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">
+                      Stalker / Ministra Portal URL
+                    </label>
+                    <input
+                      value={stalkerPortalUrl}
+                      onChange={(e) => setStalkerPortalUrl(e.target.value)}
+                      required
+                      placeholder="http://portal.example.com:8080/c/"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono text-white focus:border-violet-500 focus:outline-none"
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Supports <code className="font-mono">/c/</code>, <code className="font-mono">/portal.php</code>, or <code className="font-mono">/stalker_portal/server/load.php</code> — auto-discovers the API endpoint.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-300 mb-1">MAC Address</label>
+                      <input
+                        value={stalkerMac}
+                        onChange={(e) => setStalkerMac(e.target.value)}
+                        required
+                        placeholder="00:1A:79:12:34:56"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono uppercase text-white focus:border-violet-500 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-300 mb-1">Stream Delivery</label>
+                      <select
+                        value={stalkerStreamMode}
+                        onChange={(e) =>
+                          setStalkerStreamMode(e.target.value === 'proxy' ? 'proxy' : 'redirect')
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-violet-500 focus:outline-none"
+                      >
+                        <option value="redirect">Redirect (302) — fresh token per play</option>
+                        <option value="proxy">Proxy — relay with MAG STB headers</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-300 mb-1">
+                        Username / Login <span className="text-slate-500">(optional)</span>
+                      </label>
+                      <input
+                        value={stalkerUser}
+                        onChange={(e) => setStalkerUser(e.target.value)}
+                        placeholder="Leave blank if MAC-only"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-violet-500 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-300 mb-1">
+                        Password <span className="text-slate-500">(optional)</span>
+                      </label>
+                      <input
+                        type="password"
+                        value={stalkerPass}
+                        onChange={(e) => setStalkerPass(e.target.value)}
+                        placeholder="Portal password if required"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-violet-500 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Collapsible Advanced STB Credentials */}
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/60 overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowStalkerAdv((v) => !v)}
+                      className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      <span>Advanced STB Credentials (Model, Serial #, Device ID, Signature, Timezone)</span>
+                      {showStalkerAdv ? (
+                        <ChevronUp className="w-4 h-4 text-slate-400" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4 text-slate-400" />
+                      )}
+                    </button>
+                    {showStalkerAdv && (
+                      <div className="px-3.5 pb-3.5 pt-1 border-t border-slate-800/80 space-y-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">STB Model</label>
+                            <select
+                              value={stalkerStbType}
+                              onChange={(e) => setStalkerStbType(e.target.value)}
+                              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white focus:border-violet-500 focus:outline-none"
+                            >
+                              {['MAG250', 'MAG254', 'MAG256', 'MAG322', 'MAG324', 'MAG424', 'MAG520'].map(
+                                (m) => (
+                                  <option key={m} value={m}>
+                                    {m}
+                                  </option>
+                                )
+                              )}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">Timezone</label>
+                            <input
+                              value={stalkerTimezone}
+                              onChange={(e) => setStalkerTimezone(e.target.value)}
+                              placeholder="America/Chicago"
+                              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-white focus:border-violet-500 focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">
+                              Serial Number (SN)
+                            </label>
+                            <input
+                              value={stalkerSn}
+                              onChange={(e) => setStalkerSn(e.target.value)}
+                              placeholder="Auto-derived from MAC"
+                              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-white focus:border-violet-500 focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">Device ID</label>
+                            <input
+                              value={stalkerDevId}
+                              onChange={(e) => setStalkerDevId(e.target.value)}
+                              placeholder="Auto-derived from MAC"
+                              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-white focus:border-violet-500 focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">Device ID 2</label>
+                            <input
+                              value={stalkerDevId2}
+                              onChange={(e) => setStalkerDevId2(e.target.value)}
+                              placeholder="Auto-derived from SN"
+                              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-white focus:border-violet-500 focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">Signature</label>
+                            <input
+                              value={stalkerSig}
+                              onChange={(e) => setStalkerSig(e.target.value)}
+                              placeholder="Auto-derived"
+                              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-white focus:border-violet-500 focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Test Connection Banner */}
+                  {stalkerTestResult && (
+                    <div
+                      className={`rounded-xl border px-3.5 py-2.5 text-xs ${
+                        stalkerTestResult.ok
+                          ? 'border-emerald-500/40 bg-emerald-950/40 text-emerald-200'
+                          : 'border-rose-500/40 bg-rose-950/40 text-rose-200'
+                      }`}
+                    >
+                      <div className="font-medium">{stalkerTestResult.message}</div>
+                      {stalkerTestResult.detail?.sample_genres &&
+                        stalkerTestResult.detail.sample_genres.length > 0 && (
+                          <div className="text-[11px] text-emerald-300/80 mt-1 truncate">
+                            Genres: {stalkerTestResult.detail.sample_genres.join(', ')}
+                          </div>
+                        )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                <div>
+                  {addTab === 'stalker' && (
+                    <button
+                      type="button"
+                      onClick={handleTestStalker}
+                      disabled={stalkerTesting || busy}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/15 hover:bg-violet-500/25 disabled:opacity-50 px-3 py-2 text-xs font-medium text-violet-200 cursor-pointer"
+                    >
+                      {stalkerTesting ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <PlugZap className="w-3.5 h-3.5" />
+                      )}
+                      Test Connection
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddModal(false);
+                      resetAddForm();
+                    }}
+                    className="rounded-lg border border-slate-700 bg-slate-950 hover:bg-slate-800 px-3.5 py-2 text-xs text-slate-300 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className={`inline-flex items-center gap-1.5 rounded-lg disabled:opacity-50 px-4 py-2 text-xs font-semibold cursor-pointer ${
+                      addTab === 'stalker'
+                        ? 'bg-violet-500 hover:bg-violet-400 text-slate-950'
+                        : 'bg-sky-500 hover:bg-sky-400 text-slate-950'
+                    }`}
+                  >
+                    {busy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : addTab === 'stalker' ? (
+                      <Tv className="w-3.5 h-3.5" />
+                    ) : (
+                      <Plus className="w-3.5 h-3.5" />
+                    )}
+                    {editingStalkerId
+                      ? 'Save & Refresh Channels'
+                      : addTab === 'stalker'
+                      ? 'Connect & Load Channels'
+                      : 'Load Playlist'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

@@ -8,12 +8,14 @@ from typing import Optional
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
 from ..auth import require_auth
 from ..database import get_db
 from ..m3u_service import generate_combined_m3u, generate_combined_xmltv
+from ..stalker_service import StalkerError, resolve_stalker_stream_url
 from ..xtream_service import (
     build_auth_response,
     extract_proxy_headers,
@@ -167,7 +169,11 @@ def xtream_get_m3u(
         raise HTTPException(status_code=401, detail="Invalid Xtream credentials")
     base = str(request.base_url).rstrip("/")
     epg_url = f"{base}/xmltv.php?username={username}&password={password}"
-    m3u_text = generate_combined_m3u(epg_url=epg_url)
+    m3u_text = generate_combined_m3u(
+        epg_url=epg_url,
+        base_url=base,
+        xtream_creds=(username, password),
+    )
     return Response(
         content=m3u_text,
         media_type="audio/x-mpegurl; charset=utf-8",
@@ -193,11 +199,28 @@ async def _serve_live_stream(username: str, password: str, stream_spec: str):
         raise HTTPException(status_code=404, detail="Channel not found or disabled")
 
     target_url = ch["stream_url"]
-    if cfg["stream_mode"] != "proxy":
+    req_headers = extract_proxy_headers(ch.get("extra_lines") or [])
+    use_proxy = cfg["stream_mode"] == "proxy"
+
+    if target_url.startswith("stalker://"):
+        try:
+            resolved_url, mag_headers, stalker_mode = await run_in_threadpool(
+                resolve_stalker_stream_url, ch
+            )
+        except StalkerError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Stalker stream resolution error: {exc}") from exc
+        target_url = resolved_url
+        if stalker_mode == "proxy":
+            use_proxy = True
+        for hk, hv in mag_headers.items():
+            req_headers.setdefault(hk, hv)
+
+    if not use_proxy:
         return RedirectResponse(url=target_url, status_code=302)
 
-    # Proxy mode: relay stream bytes through the portal with any M3U custom headers
-    req_headers = extract_proxy_headers(ch.get("extra_lines") or [])
+    # Proxy mode: relay stream bytes through the portal with any M3U/MAG custom headers
     client = httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(15.0, read=None))
     req = client.build_request("GET", target_url, headers=req_headers)
     try:

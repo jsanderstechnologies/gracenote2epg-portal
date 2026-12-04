@@ -97,6 +97,7 @@ class Database:
                     name TEXT NOT NULL,
                     source_type TEXT NOT NULL DEFAULT 'upload',
                     url TEXT NOT NULL DEFAULT '',
+                    source_config TEXT NOT NULL DEFAULT '{}',
                     enabled INTEGER NOT NULL DEFAULT 1,
                     channel_count INTEGER NOT NULL DEFAULT 0,
                     last_refreshed_at TEXT,
@@ -142,6 +143,14 @@ class Database:
                 );
                 """
             )
+            # Idempotent schema migrations for existing databases
+            m3u_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(m3u_sources)").fetchall()
+            }
+            if "source_config" not in m3u_cols:
+                conn.execute(
+                    "ALTER TABLE m3u_sources ADD COLUMN source_config TEXT NOT NULL DEFAULT '{}'"
+                )
             # Mark any orphaned 'running' rows from an abrupt container stop as failed
             conn.execute(
                 """
@@ -387,6 +396,20 @@ class Database:
 
     # ----- M3U Sources & Channel Mappings -----
 
+    def _decode_m3u_source_row(self, row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["enabled"] = bool(d["enabled"])
+        raw_cfg = d.get("source_config")
+        if isinstance(raw_cfg, str):
+            try:
+                parsed = json.loads(raw_cfg) if raw_cfg.strip() else {}
+                d["source_config"] = parsed if isinstance(parsed, dict) else {}
+            except json.JSONDecodeError:
+                d["source_config"] = {}
+        elif not isinstance(raw_cfg, dict):
+            d["source_config"] = {}
+        return d
+
     def list_m3u_sources(self) -> List[Dict[str, Any]]:
         with self._conn() as conn:
             rows = conn.execute(
@@ -398,12 +421,7 @@ class Database:
                 ORDER BY s.created_at ASC, s.id ASC
                 """
             ).fetchall()
-            out = []
-            for r in rows:
-                d = dict(r)
-                d["enabled"] = bool(d["enabled"])
-                out.append(d)
-            return out
+            return [self._decode_m3u_source_row(r) for r in rows]
 
     def get_m3u_source(self, source_id: str) -> Optional[Dict[str, Any]]:
         with self._conn() as conn:
@@ -419,9 +437,7 @@ class Database:
             ).fetchone()
             if not row:
                 return None
-            d = dict(row)
-            d["enabled"] = bool(d["enabled"])
-            return d
+            return self._decode_m3u_source_row(row)
 
     def upsert_m3u_source(
         self,
@@ -430,21 +446,24 @@ class Database:
         source_type: str,
         url: str = "",
         enabled: bool = True,
+        source_config: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         now = utc_now_iso()
+        cfg_json = json.dumps(source_config if isinstance(source_config, dict) else {})
         with self._conn() as conn:
             conn.execute(
                 """
-                INSERT INTO m3u_sources (id, name, source_type, url, enabled, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO m3u_sources (id, name, source_type, url, source_config, enabled, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     source_type = excluded.source_type,
                     url = excluded.url,
+                    source_config = excluded.source_config,
                     enabled = excluded.enabled,
                     updated_at = excluded.updated_at
                 """,
-                (source_id, name, source_type, url, 1 if enabled else 0, now, now),
+                (source_id, name, source_type, url, cfg_json, 1 if enabled else 0, now, now),
             )
         return self.get_m3u_source(source_id)  # type: ignore[return-value]
 
@@ -454,6 +473,7 @@ class Database:
         name: Optional[str] = None,
         url: Optional[str] = None,
         enabled: Optional[bool] = None,
+        source_config: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         existing = self.get_m3u_source(source_id)
         if not existing:
@@ -461,11 +481,12 @@ class Database:
         new_name = existing["name"] if name is None else name
         new_url = existing["url"] if url is None else url
         new_enabled = existing["enabled"] if enabled is None else enabled
+        new_cfg = existing.get("source_config", {}) if source_config is None else source_config
         now = utc_now_iso()
         with self._conn() as conn:
             conn.execute(
-                "UPDATE m3u_sources SET name = ?, url = ?, enabled = ?, updated_at = ? WHERE id = ?",
-                (new_name, new_url, 1 if new_enabled else 0, now, source_id),
+                "UPDATE m3u_sources SET name = ?, url = ?, source_config = ?, enabled = ?, updated_at = ? WHERE id = ?",
+                (new_name, new_url, json.dumps(new_cfg), 1 if new_enabled else 0, now, source_id),
             )
         return self.get_m3u_source(source_id)
 

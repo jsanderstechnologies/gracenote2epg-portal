@@ -113,6 +113,7 @@ def create_app() -> FastAPI:
             or full_path.startswith("xmltv")
             or full_path.startswith("m3u/")
             or full_path.startswith("live/")
+            or full_path.startswith("stalker/")
             or full_path in ("playlist.m3u", "player_api.php", "xmltv.php", "get.php")
         ):
             raise HTTPException(status_code=404, detail="Not found")

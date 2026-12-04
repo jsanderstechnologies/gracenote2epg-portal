@@ -21,6 +21,8 @@ import type {
   ProfileSummary,
   RunRecord,
   ScheduleInfo,
+  StalkerSourceConfig,
+  StalkerTestResult,
   StationDiscoveryResponse,
   TvhTestResult,
   XtreamConfig,
@@ -354,7 +356,27 @@ export const api = {
       auto_match?: { matched: number; already_mapped: number; unmatched: number } | null;
     }>;
   },
-  updateM3uSource: (sourceId: string, payload: { name?: string; url?: string; enabled?: boolean }) =>
+  testStalkerSource: (payload: StalkerSourceConfig) =>
+    request<StalkerTestResult>('/api/m3u/sources/stalker/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  addStalkerSource: (payload: StalkerSourceConfig & { id: string; name: string }) =>
+    request<{
+      source: M3uSource;
+      sync: { total: number; added: number; updated: number; removed: number };
+      auto_match?: { matched: number; already_mapped: number; unmatched: number } | null;
+      stalker?: { api_endpoint: string; genre_count: number; channel_count: number };
+    }>('/api/m3u/sources/stalker', { method: 'POST', body: JSON.stringify(payload) }),
+  updateM3uSource: (
+    sourceId: string,
+    payload: {
+      name?: string;
+      url?: string;
+      enabled?: boolean;
+      source_config?: Partial<StalkerSourceConfig>;
+    }
+  ) =>
     request<M3uSource>(`/api/m3u/sources/${encodeURIComponent(sourceId)}`, {
       method: 'PUT',
       body: JSON.stringify(payload),

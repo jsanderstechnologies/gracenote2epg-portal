@@ -278,11 +278,42 @@ export interface BackupRestoreResponse {
   m3u_sources_restored?: number;
 }
 
+export interface StalkerSourceConfig {
+  portal_url: string;
+  mac: string;
+  username?: string;
+  password?: string;
+  serial_number?: string;
+  device_id?: string;
+  device_id2?: string;
+  signature?: string;
+  stb_type?: string;
+  timezone?: string;
+  stream_mode?: 'redirect' | 'proxy';
+  api_endpoint?: string;
+}
+
+export interface StalkerTestResult {
+  ok: boolean;
+  api_endpoint: string;
+  mac: string;
+  stb_type: string;
+  genre_count: number;
+  sample_genres: string[];
+  account?: {
+    login?: string;
+    status?: string;
+    expire_date?: string;
+    mac?: string;
+  };
+}
+
 export interface M3uSource {
   id: string;
   name: string;
-  source_type: 'url' | 'upload';
+  source_type: 'url' | 'upload' | 'stalker';
   url: string;
+  source_config?: Partial<StalkerSourceConfig>;
   enabled: boolean;
   channel_count: number;
   enabled_count: number;

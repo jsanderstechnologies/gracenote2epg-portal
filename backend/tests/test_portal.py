@@ -839,3 +839,232 @@ http://iptv.example.local/live/random.ts
     assert restored_cfg["only_mapped_channels"] is False
     assert restored_cfg["epg_name_style"] == "callsign"
 
+
+def test_stalker_portal_emulator_end_to_end(client, monkeypatch):
+    """End-to-end test of Stalker/Ministra STB handshake, auth, channel import, EPG match, playback, and backup."""
+    from app.stalker_service import (
+        StalkerClient,
+        candidate_portal_endpoints,
+        normalize_mac,
+        strip_cmd_prefix,
+    )
+
+    assert normalize_mac("00-1a-79-ab-cd-ef") == "00:1A:79:AB:CD:EF"
+    assert strip_cmd_prefix("ffrt http://cdn.example.local/live/101.ts") == "http://cdn.example.local/live/101.ts"
+    eps = candidate_portal_endpoints("http://stalker.example.local:8080/c/")
+    assert eps[0] == "http://stalker.example.local:8080/portal.php"
+
+    # Seed EPG profiles
+    assert client.post("/api/profiles", json={"id": "directv", "name": "DirecTV"}).status_code == 201
+    profile_paths("default")["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+    profile_paths("directv")["xmltv_file"].write_text(SAMPLE_XMLTV_SECOND, encoding="utf-8")
+
+    # Mock Stalker portal HTTP responses
+    call_log = []
+
+    class FakeResp:
+        def __init__(self, payload: dict, status_code: int = 200):
+            self._payload = payload
+            self.status_code = status_code
+            self.text = json.dumps(payload)
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return self._payload
+
+    def fake_session_get(self, url, params=None, headers=None, timeout=None, allow_redirects=True):
+        params = params or {}
+        headers = headers or {}
+        call_log.append((url, params.get("type"), params.get("action"), headers.get("Cookie", "")))
+        assert "00%3A1A%3A79%3A11%3A22%3A33" in headers.get("Cookie", "")
+        assert "MAG200" in headers.get("User-Agent", "")
+
+        action = params.get("action")
+        if action == "handshake":
+            return FakeResp({"js": {"token": "TOK_STALKER_123", "random": "rnd99"}})
+        if action == "do_auth":
+            if params.get("login") == "stbuser" and params.get("password") == "stbpass":
+                return FakeResp({"js": True})
+            return FakeResp({"js": False})
+        if action == "get_profile":
+            assert headers.get("Authorization") == "Bearer TOK_STALKER_123"
+            return FakeResp(
+                {
+                    "js": {
+                        "id": "42",
+                        "mac": "00:1A:79:11:22:33",
+                        "login": "stbuser",
+                        "status": 1,
+                        "expire_billing_date": "2027-12-31",
+                    }
+                }
+            )
+        if action == "get_genres":
+            return FakeResp(
+                {
+                    "js": [
+                        {"id": "*", "title": "All"},
+                        {"id": "10", "title": "USA Locals"},
+                        {"id": "20", "title": "USA Sports"},
+                    ]
+                }
+            )
+        if action == "get_all_channels":
+            return FakeResp(
+                {
+                    "js": {
+                        "data": [
+                            {
+                                "id": "501",
+                                "name": "US: KGTV HD",
+                                "number": "901",
+                                "tv_genre_id": "10",
+                                "logo": "/logos/kgtv.png",
+                                "cmd": "ffrt http://origin.stalker.local/play/501",
+                                "use_http_tmp_link": "1",
+                            },
+                            {
+                                "id": "502",
+                                "name": "US: ESPN FHD",
+                                "number": "902",
+                                "tv_genre_id": "20",
+                                "logo": "",
+                                "cmd": "ffmpeg http://origin.stalker.local/play/502",
+                                "use_http_tmp_link": "1",
+                            },
+                            {
+                                "id": "503",
+                                "name": "Unmapped Promo TV",
+                                "number": "903",
+                                "tv_genre_id": "20",
+                                "logo": "",
+                                "cmd": "ffrt http://origin.stalker.local/play/503",
+                                "use_http_tmp_link": "1",
+                            },
+                        ]
+                    }
+                }
+            )
+        if action == "create_link":
+            assert headers.get("Authorization") == "Bearer TOK_STALKER_123"
+            cmd = params.get("cmd", "")
+            if "502" in cmd:
+                return FakeResp(
+                    {"js": {"cmd": "ffmpeg http://stream.stalker.local/live/502.ts?play_token=fresh502"}}
+                )
+            return FakeResp(
+                {"js": {"cmd": "ffrt http://stream.stalker.local/live/501.ts?play_token=fresh501"}}
+            )
+        return FakeResp({"js": {}})
+
+    monkeypatch.setattr("requests.Session.get", fake_session_get)
+
+    # 1. Invalid MAC rejected with 400
+    bad_mac = client.post(
+        "/api/m3u/sources/stalker/test",
+        json={"portal_url": "http://stalker.example.local:8080/c/", "mac": "not-a-mac"},
+    )
+    assert bad_mac.status_code == 400
+
+    # 2. Wrong password rejected with 502
+    bad_pass = client.post(
+        "/api/m3u/sources/stalker/test",
+        json={
+            "portal_url": "http://stalker.example.local:8080/c/",
+            "mac": "00:1a:79:11:22:33",
+            "username": "stbuser",
+            "password": "wrong",
+        },
+    )
+    assert bad_pass.status_code == 502
+
+    # 3. Valid test connection succeeds
+    ok_test = client.post(
+        "/api/m3u/sources/stalker/test",
+        json={
+            "portal_url": "http://stalker.example.local:8080/c/",
+            "mac": "00:1a:79:11:22:33",
+            "username": "stbuser",
+            "password": "stbpass",
+            "stb_type": "MAG254",
+        },
+    )
+    assert ok_test.status_code == 200
+    assert ok_test.json()["ok"] is True
+    assert ok_test.json()["mac"] == "00:1A:79:11:22:33"
+    assert ok_test.json()["genre_count"] == 2
+    assert ok_test.json()["account"]["expire_date"] == "2027-12-31"
+
+    # 4. Add Stalker portal source -> fetches 3 channels & auto-matches 2 to EPG
+    added = client.post(
+        "/api/m3u/sources/stalker",
+        json={
+            "id": "my-stalker",
+            "name": "My Stalker",
+            "portal_url": "http://stalker.example.local:8080/c/",
+            "mac": "00:1a:79:11:22:33",
+            "username": "stbuser",
+            "password": "stbpass",
+            "stb_type": "MAG254",
+            "stream_mode": "redirect",
+        },
+    )
+    assert added.status_code == 201
+    body = added.json()
+    assert body["source"]["source_type"] == "stalker"
+    assert body["source"]["source_config"]["mac"] == "00:1A:79:11:22:33"
+    assert body["sync"]["total"] == 3
+    assert body["auto_match"]["matched"] == 2  # KGTV + ESPN matched, Promo unmatched
+
+    # 5. Combined M3U includes ONLY the 2 matched channels, using EPG ch#/name & /stalker/play URLs
+    m3u_text = client.get("/playlist.m3u").text
+    assert "Unmapped Promo TV" not in m3u_text
+    assert 'tvg-chno="5.1"' in m3u_text
+    assert 'tvg-chno="206"' in m3u_text
+    assert ",KGTV" in m3u_text
+    assert ",ESPN" in m3u_text
+    assert "http://testserver/stalker/play/" in m3u_text
+
+    # 6. Playing a Stalker channel via /stalker/play/{id}.ts calls create_link and 302-redirects
+    chs = client.get("/api/m3u/channels?source_id=my-stalker").json()["channels"]
+    espn_ch = next(c for c in chs if "ESPN" in c["name"])
+    play_resp = client.get(f"/stalker/play/{espn_ch['id']}.ts", follow_redirects=False)
+    assert play_resp.status_code == 302
+    assert play_resp.headers["location"] == "http://stream.stalker.local/live/502.ts?play_token=fresh502"
+
+    # 7. Xtream Codes /get.php & /live/... also seamlessly play Stalker streams
+    client.put(
+        "/api/xtream/config",
+        json={"enabled": True, "username": "tivimate", "password": "secret99", "stream_mode": "redirect"},
+    )
+    get_php = client.get("/get.php", params={"username": "tivimate", "password": "secret99"}).text
+    assert f"http://testserver/live/tivimate/secret99/{espn_ch['id']}.ts" in get_php
+    xt_play = client.get(f"/live/tivimate/secret99/{espn_ch['id']}.ts", follow_redirects=False)
+    assert xt_play.status_code == 302
+    assert xt_play.headers["location"] == "http://stream.stalker.local/live/502.ts?play_token=fresh502"
+
+    # 8. Refresh Stalker source preserves EPG mappings
+    ref = client.post("/api/m3u/sources/my-stalker/refresh")
+    assert ref.status_code == 200
+    assert ref.json()["source"]["mapped_count"] == 2
+
+    # 9. Full portal backup & restore preserves Stalker source_config
+    backup_bytes = client.get("/api/backup/export").content
+    assert client.delete("/api/m3u/sources/my-stalker").status_code == 200
+    rest = client.post(
+        "/api/backup/restore",
+        files={"file": ("full.json", backup_bytes, "application/json")},
+        data={"mode": "merge"},
+    )
+    assert rest.status_code == 200
+    sources = client.get("/api/m3u/sources").json()["sources"]
+    restored_stalker = next(s for s in sources if s["id"] == "my-stalker")
+    assert restored_stalker["source_type"] == "stalker"
+    assert restored_stalker["source_config"]["mac"] == "00:1A:79:11:22:33"
+    assert restored_stalker["source_config"]["username"] == "stbuser"
+    assert restored_stalker["source_config"]["password"] == "stbpass"
+
+

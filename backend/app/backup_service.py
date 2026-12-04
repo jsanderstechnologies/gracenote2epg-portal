@@ -68,6 +68,7 @@ def export_portal_backup(profile_id: Optional[str] = None) -> Dict[str, Any]:
                     "name": src["name"],
                     "source_type": src["source_type"],
                     "url": src.get("url", ""),
+                    "source_config": src.get("source_config", {}),
                     "enabled": bool(src["enabled"]),
                     "channels": [
                         {
@@ -309,6 +310,7 @@ def restore_portal_backup(raw_bytes: bytes, mode: str = "merge") -> Dict[str, An
             source_type=str(src.get("source_type") or "upload"),
             url=str(src.get("url") or ""),
             enabled=bool(src.get("enabled", True)),
+            source_config=src.get("source_config") if isinstance(src.get("source_config"), dict) else {},
         )
         chs = src.get("channels") or []
         if isinstance(chs, list) and chs:

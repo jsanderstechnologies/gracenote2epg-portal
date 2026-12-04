@@ -17,6 +17,11 @@ import requests
 from .database import get_db
 from .profiles import profile_paths, validate_profile_id
 from .settings import get_settings
+from .stalker_service import (
+    StalkerClient,
+    invalidate_stalker_token,
+    normalize_stalker_config,
+)
 from .xmltv_service import browse_xmltv_channels
 
 SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -205,13 +210,68 @@ def create_or_update_m3u_source(
     return {"source": source, "sync": sync_stats, "auto_match": auto_match_result}
 
 
+def create_or_update_stalker_source(
+    source_id: str,
+    name: str,
+    stalker_config: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Connect to a Stalker / Ministra portal, fetch channels, save source, and auto-match EPG."""
+    clean_id = validate_source_id(source_id)
+    cfg = normalize_stalker_config(stalker_config)
+
+    client = StalkerClient(cfg)
+    parsed, meta = client.fetch_channels(clean_id)
+    if meta.get("api_endpoint"):
+        cfg["api_endpoint"] = meta["api_endpoint"]
+
+    db = get_db()
+    db.upsert_m3u_source(
+        source_id=clean_id,
+        name=(name or clean_id).strip(),
+        source_type="stalker",
+        url=cfg["portal_url"],
+        enabled=True,
+        source_config=cfg,
+    )
+    invalidate_stalker_token(clean_id)
+    sync_stats = db.sync_m3u_channels(clean_id, parsed)
+    auto_match_result = None
+    if db.get_m3u_output_config().get("auto_match_on_import", True):
+        auto_match_result = auto_match_m3u_channels(source_id=clean_id)
+    source = db.get_m3u_source(clean_id)
+    return {
+        "source": source,
+        "sync": sync_stats,
+        "auto_match": auto_match_result,
+        "stalker": meta,
+    }
+
+
 def refresh_m3u_source(source_id: str) -> Dict[str, Any]:
     db = get_db()
     src = db.get_m3u_source(source_id)
     if not src:
         raise FileNotFoundError(f"M3U source '{source_id}' not found")
+    if src["source_type"] == "stalker":
+        cfg = normalize_stalker_config(src.get("source_config") or {"portal_url": src.get("url", "")})
+        client = StalkerClient(cfg)
+        parsed, meta = client.fetch_channels(source_id)
+        if meta.get("api_endpoint") and meta["api_endpoint"] != cfg.get("api_endpoint"):
+            cfg["api_endpoint"] = meta["api_endpoint"]
+            db.update_m3u_source(source_id, source_config=cfg)
+        invalidate_stalker_token(source_id)
+        sync_stats = db.sync_m3u_channels(source_id, parsed)
+        auto_match_result = None
+        if db.get_m3u_output_config().get("auto_match_on_import", True):
+            auto_match_result = auto_match_m3u_channels(source_id=source_id)
+        return {
+            "source": db.get_m3u_source(source_id),
+            "sync": sync_stats,
+            "auto_match": auto_match_result,
+            "stalker": meta,
+        }
     if src["source_type"] != "url" or not src.get("url"):
-        raise ValueError("Only URL-based M3U sources can be refreshed automatically.")
+        raise ValueError("Only URL and Stalker sources can be refreshed automatically.")
     text = fetch_m3u_from_url(src["url"])
     parsed = parse_m3u_content(text)
     _m3u_file_path(source_id).write_text(text, encoding="utf-8")
@@ -230,6 +290,7 @@ def delete_m3u_source(source_id: str) -> None:
     db = get_db()
     if not db.delete_m3u_source(source_id):
         raise FileNotFoundError(f"M3U source '{source_id}' not found")
+    invalidate_stalker_token(source_id)
     p = _m3u_file_path(source_id)
     if p.exists():
         p.unlink(missing_ok=True)
@@ -572,9 +633,15 @@ def get_combined_summary() -> Dict[str, Any]:
     }
 
 
-def generate_combined_m3u(epg_url: str = "") -> str:
+def generate_combined_m3u(
+    epg_url: str = "",
+    base_url: str = "",
+    api_key: str = "",
+    xtream_creds: Optional[Tuple[str, str]] = None,
+) -> str:
     """Build custom combined M3U playlist using resolved EPG filtering & metadata."""
     channels = resolve_output_channels()
+    clean_base = (base_url or "").rstrip("/")
 
     header = (
         f'#EXTM3U url-tvg="{_escape_m3u_attr(epg_url)}" x-tvg-url="{_escape_m3u_attr(epg_url)}"'
@@ -608,7 +675,16 @@ def generate_combined_m3u(epg_url: str = "") -> str:
         for extra in ch.get("extra_lines") or []:
             if extra.strip():
                 lines.append(extra.strip())
-        lines.append(ch["stream_url"])
+
+        stream_url = ch["stream_url"]
+        if stream_url.startswith("stalker://"):
+            if xtream_creds:
+                u, p = xtream_creds
+                stream_url = f"{clean_base}/live/{u}/{p}/{ch['id']}.ts"
+            else:
+                suffix = f"?key={api_key}" if api_key else ""
+                stream_url = f"{clean_base}/stalker/play/{ch['id']}.ts{suffix}"
+        lines.append(stream_url)
 
     return "\n".join(lines) + "\n"
 

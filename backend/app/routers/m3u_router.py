@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import gzip
+import re
 from typing import Any, Dict, List, Optional
 
+import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
 from ..auth import require_auth, require_xmltv_access
@@ -13,6 +17,7 @@ from ..database import get_db
 from ..m3u_service import (
     auto_match_m3u_channels,
     create_or_update_m3u_source,
+    create_or_update_stalker_source,
     delete_m3u_source,
     generate_combined_m3u,
     generate_combined_xmltv,
@@ -20,9 +25,18 @@ from ..m3u_service import (
     get_combined_summary,
     refresh_m3u_source,
 )
+from ..stalker_service import (
+    StalkerClient,
+    StalkerError,
+    invalidate_stalker_token,
+    normalize_stalker_config,
+    resolve_stalker_stream_url,
+)
 
 api_router = APIRouter(prefix="/api/m3u", tags=["m3u"], dependencies=[Depends(require_auth)])
 feed_router = APIRouter(tags=["combined-feeds"])
+
+STREAM_SPEC_RE = re.compile(r"^(\d+)(?:\.[A-Za-z0-9]+)?$")
 
 
 class M3uUrlSourceRequest(BaseModel):
@@ -37,10 +51,30 @@ class M3uPasteSourceRequest(BaseModel):
     content: str
 
 
+class StalkerTestRequest(BaseModel):
+    portal_url: str
+    mac: str
+    username: str = ""
+    password: str = ""
+    serial_number: str = ""
+    device_id: str = ""
+    device_id2: str = ""
+    signature: str = ""
+    stb_type: str = "MAG250"
+    timezone: str = "America/Chicago"
+    stream_mode: str = "redirect"
+
+
+class StalkerSourceRequest(StalkerTestRequest):
+    id: str
+    name: str
+
+
 class M3uSourceUpdateRequest(BaseModel):
     name: Optional[str] = None
     url: Optional[str] = None
     enabled: Optional[bool] = None
+    source_config: Optional[Dict[str, Any]] = None
 
 
 class M3uChannelUpdateRequest(BaseModel):
@@ -154,16 +188,62 @@ async def upload_m3u_source(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@api_router.post("/sources/stalker/test")
+def test_stalker_source(payload: StalkerTestRequest):
+    try:
+        client = StalkerClient(payload.model_dump())
+        return client.test_connection()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except StalkerError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Stalker portal error: {exc}") from exc
+
+
+@api_router.post("/sources/stalker", status_code=201)
+def add_stalker_source(payload: StalkerSourceRequest):
+    try:
+        cfg = payload.model_dump(exclude={"id", "name"})
+        return create_or_update_stalker_source(
+            source_id=payload.id,
+            name=payload.name,
+            stalker_config=cfg,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except StalkerError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to load Stalker portal: {exc}") from exc
+
+
 @api_router.put("/sources/{source_id}")
 def update_source(source_id: str, payload: M3uSourceUpdateRequest):
-    updated = get_db().update_m3u_source(
+    db = get_db()
+    existing = db.get_m3u_source(source_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"M3U source '{source_id}' not found")
+
+    new_url = payload.url
+    new_cfg = payload.source_config
+    if new_cfg is not None and existing["source_type"] == "stalker":
+        try:
+            merged = dict(existing.get("source_config") or {})
+            merged.update(new_cfg)
+            new_cfg = normalize_stalker_config(merged)
+            new_url = new_cfg["portal_url"]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        invalidate_stalker_token(source_id)
+
+    updated = db.update_m3u_source(
         source_id=source_id,
         name=payload.name,
-        url=payload.url,
+        url=new_url,
         enabled=payload.enabled,
+        source_config=new_cfg,
     )
-    if not updated:
-        raise HTTPException(status_code=404, detail=f"M3U source '{source_id}' not found")
     return updated
 
 
@@ -304,7 +384,13 @@ def _build_epg_url(request: Request) -> str:
 @feed_router.get("/playlist.m3u", dependencies=[Depends(require_xmltv_access)])
 @feed_router.get("/m3u/combined.m3u", dependencies=[Depends(require_xmltv_access)])
 def serve_combined_m3u(request: Request):
-    m3u_text = generate_combined_m3u(epg_url=_build_epg_url(request))
+    base = str(request.base_url).rstrip("/")
+    api_key = request.query_params.get("key") or ""
+    m3u_text = generate_combined_m3u(
+        epg_url=_build_epg_url(request),
+        base_url=base,
+        api_key=api_key,
+    )
     return Response(
         content=m3u_text,
         media_type="audio/x-mpegurl; charset=utf-8",
@@ -313,6 +399,50 @@ def serve_combined_m3u(request: Request):
             "Cache-Control": "no-cache",
         },
     )
+
+
+@feed_router.get("/stalker/play/{stream_spec}", dependencies=[Depends(require_xmltv_access)])
+async def serve_stalker_stream(stream_spec: str, mode: Optional[str] = Query(default=None)):
+    """Resolve a fresh Stalker/Ministra stream link via create_link and redirect or proxy it."""
+    m = STREAM_SPEC_RE.match(stream_spec)
+    if not m:
+        raise HTTPException(status_code=404, detail="Stream not found")
+
+    channel_id = int(m.group(1))
+    ch = get_db().get_m3u_channel(channel_id)
+    if not ch or not ch["enabled"] or not ch["source_enabled"]:
+        raise HTTPException(status_code=404, detail="Channel not found or disabled")
+
+    try:
+        target_url, mag_headers, stalker_mode = await run_in_threadpool(resolve_stalker_stream_url, ch)
+    except StalkerError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to resolve Stalker stream: {exc}") from exc
+
+    effective_mode = (mode or stalker_mode or "redirect").strip().lower()
+    if effective_mode != "proxy":
+        return RedirectResponse(url=target_url, status_code=302)
+
+    client = httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(15.0, read=None))
+    req = client.build_request("GET", target_url, headers=mag_headers)
+    try:
+        upstream = await client.send(req, stream=True)
+    except Exception as exc:
+        await client.aclose()
+        raise HTTPException(status_code=502, detail=f"Upstream Stalker stream error: {exc}") from exc
+
+    media_type = upstream.headers.get("content-type", "video/mp2t")
+
+    async def stream_gen():
+        try:
+            async for chunk in upstream.aiter_bytes(chunk_size=65536):
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(stream_gen(), media_type=media_type)
 
 
 @feed_router.get("/xmltv/combined.xml", dependencies=[Depends(require_xmltv_access)])
