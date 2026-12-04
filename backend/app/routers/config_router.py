@@ -4,13 +4,18 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from ..auth import require_auth
 from ..database import get_db
 from ..integrations import detect_lineup, search_lineups, test_tvheadend_connection
 from ..profiles import (
+    create_manual_config_backup,
+    delete_config_backup,
+    ensure_profile_dirs,
+    get_config_backup_path,
     list_config_backups,
     read_config,
     restore_config_backup,
@@ -86,6 +91,49 @@ def put_profile_raw_config(profile_id: str, payload: RawXmlUpdateRequest):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/profiles/{profile_id}/config/download")
+def download_active_config(profile_id: str):
+    _ensure_profile(profile_id)
+    cfg_file = ensure_profile_dirs(profile_id)["config_file"]
+    filename = "gracenote2epg.xml" if profile_id == "default" else f"gracenote2epg-{profile_id}.xml"
+    return FileResponse(cfg_file, media_type="application/xml", filename=filename)
+
+
+@router.post("/profiles/{profile_id}/config/import")
+async def import_xml_config(profile_id: str, file: UploadFile = File(...)):
+    _ensure_profile(profile_id)
+    raw = await file.read()
+    try:
+        raw_xml = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=400, detail="File must be UTF-8 encoded XML") from exc
+    try:
+        updated = save_raw_config_xml(profile_id, raw_xml)
+        updated["backups"] = list_config_backups(profile_id)
+        return updated
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/profiles/{profile_id}/config/backups", status_code=201)
+def create_backup_snapshot(profile_id: str):
+    _ensure_profile(profile_id)
+    created = create_manual_config_backup(profile_id)
+    return {"created": created, "backups": list_config_backups(profile_id)}
+
+
+@router.get("/profiles/{profile_id}/config/backups/{filename}/download")
+def download_config_backup(profile_id: str, filename: str):
+    _ensure_profile(profile_id)
+    try:
+        path = get_config_backup_path(profile_id, filename)
+        return FileResponse(path, media_type="application/xml", filename=filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.post("/profiles/{profile_id}/config/backups/{filename}/restore")
 def restore_backup(profile_id: str, filename: str):
     _ensure_profile(profile_id)
@@ -93,6 +141,18 @@ def restore_backup(profile_id: str, filename: str):
         updated = restore_config_backup(profile_id, filename)
         updated["backups"] = list_config_backups(profile_id)
         return updated
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.delete("/profiles/{profile_id}/config/backups/{filename}")
+def remove_config_backup(profile_id: str, filename: str):
+    _ensure_profile(profile_id)
+    try:
+        delete_config_backup(profile_id, filename)
+        return {"deleted": filename, "backups": list_config_backups(profile_id)}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:

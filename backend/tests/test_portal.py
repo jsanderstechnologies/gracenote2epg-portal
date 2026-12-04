@@ -327,3 +327,114 @@ def test_parse_run_stats():
     assert st["series_cached"] == 310
     assert st["network_requests"] == 21
     assert st["rate_limited"] == 2
+
+
+def test_full_portal_backup_preview_and_restore(client):
+    # Customize default profile + schedule + create a second profile
+    cfg = client.get("/api/profiles/default/config").json()
+    cfg["settings"]["zipcode"] = "90210"
+    cfg["settings"]["slist"] = "10101,20202"
+    assert client.put(
+        "/api/profiles/default/config",
+        json={"settings": cfg["settings"], "image_sources": cfg["image_sources"]},
+    ).status_code == 200
+    assert client.put(
+        "/api/profiles/default/schedule",
+        json={
+            "enabled": True,
+            "cron_expr": "15 4 * * *",
+            "run_on_startup": True,
+            "log_level": "debug",
+            "refresh_override": "24",
+        },
+    ).status_code == 200
+    assert client.post(
+        "/api/profiles",
+        json={"id": "cable-hd", "name": "Cable HD", "description": "Cable lineup", "clone_from": "default"},
+    ).status_code == 201
+
+    # Export full backup JSON
+    exp = client.get("/api/backup/export")
+    assert exp.status_code == 200
+    backup_bytes = exp.content
+    bundle = exp.json()
+    assert bundle["format"] == "gracenote2epg-portal-backup"
+    assert len(bundle["profiles"]) == 2
+
+    # Mutate live state: change default zipcode, delete cable-hd, add extra profile
+    cfg["settings"]["zipcode"] = "92101"
+    cfg["settings"]["slist"] = ""
+    client.put(
+        "/api/profiles/default/config",
+        json={"settings": cfg["settings"], "image_sources": cfg["image_sources"]},
+    )
+    client.delete("/api/profiles/cable-hd")
+    client.post("/api/profiles", json={"id": "temp-extra", "name": "Temp Extra"})
+
+    # Dry-run preview
+    prev = client.post(
+        "/api/backup/preview",
+        files={"file": ("backup.json", backup_bytes, "application/json")},
+    )
+    assert prev.status_code == 200
+    prev_data = prev.json()
+    assert prev_data["profile_count"] == 2
+    actions = {p["id"]: p["action"] for p in prev_data["profiles"]}
+    assert actions == {"default": "update", "cable-hd": "create"}
+    assert prev_data["would_delete_on_replace"] == ["temp-extra"]
+
+    # Merge restore keeps temp-extra, restores default + recreates cable-hd
+    rest_merge = client.post(
+        "/api/backup/restore",
+        files={"file": ("backup.json", backup_bytes, "application/json")},
+        data={"mode": "merge"},
+    )
+    assert rest_merge.status_code == 200
+    assert rest_merge.json()["created"] == ["cable-hd"]
+    assert rest_merge.json()["updated"] == ["default"]
+    assert rest_merge.json()["deleted"] == []
+    assert client.get("/api/profiles/default/config").json()["settings"]["zipcode"] == "90210"
+    assert client.get("/api/profiles/default/config").json()["settings"]["slist"] == "10101,20202"
+    assert client.get("/api/profiles/default/schedule").json()["cron_expr"] == "15 4 * * *"
+    assert any(p["id"] == "temp-extra" for p in client.get("/api/profiles").json()["profiles"])
+
+    # Replace restore removes temp-extra
+    rest_replace = client.post(
+        "/api/backup/restore",
+        files={"file": ("backup.json", backup_bytes, "application/json")},
+        data={"mode": "replace"},
+    )
+    assert rest_replace.status_code == 200
+    assert rest_replace.json()["deleted"] == ["temp-extra"]
+    assert not any(p["id"] == "temp-extra" for p in client.get("/api/profiles").json()["profiles"])
+
+    # Invalid backup rejected
+    bad = client.post(
+        "/api/backup/preview",
+        files={"file": ("bad.json", b'{"format":"wrong"}', "application/json")},
+    )
+    assert bad.status_code == 400
+
+
+def test_single_profile_xml_import_export_and_snapshots(client):
+    # Download active XML
+    dl = client.get("/api/profiles/default/config/download")
+    assert dl.status_code == 200
+    xml_bytes = dl.content
+    assert b"<settings" in xml_bytes
+
+    # Create manual snapshot, download it, delete it
+    snap = client.post("/api/profiles/default/config/backups")
+    assert snap.status_code == 201
+    fname = snap.json()["created"]["filename"]
+    assert client.get(f"/api/profiles/default/config/backups/{fname}/download").status_code == 200
+    assert client.delete(f"/api/profiles/default/config/backups/{fname}").status_code == 200
+
+    # Import modified XML file
+    modified = xml_bytes.replace(b">92101<", b">60601<")
+    imp = client.post(
+        "/api/profiles/default/config/import",
+        files={"file": ("gracenote2epg.xml", modified, "application/xml")},
+    )
+    assert imp.status_code == 200
+    assert imp.json()["settings"]["zipcode"] == "60601"

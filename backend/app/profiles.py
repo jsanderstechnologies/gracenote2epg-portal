@@ -462,12 +462,44 @@ def list_config_backups(profile_id: str) -> List[Dict[str, Any]]:
     return items
 
 
-def restore_config_backup(profile_id: str, filename: str) -> Dict[str, Any]:
+def _resolve_config_backup(profile_id: str, filename: str) -> Path:
     if Path(filename).name != filename or not filename.startswith("gracenote2epg.xml.backup."):
         raise ValueError("Invalid backup filename")
     paths = ensure_profile_dirs(profile_id)
     backup_file = (paths["conf_dir"] / filename).resolve()
     if not str(backup_file).startswith(str(paths["conf_dir"].resolve())) or not backup_file.is_file():
         raise FileNotFoundError(f"Backup '{filename}' not found")
+    return backup_file
+
+
+def get_config_backup_path(profile_id: str, filename: str) -> Path:
+    return _resolve_config_backup(profile_id, filename)
+
+
+def delete_config_backup(profile_id: str, filename: str) -> None:
+    backup_file = _resolve_config_backup(profile_id, filename)
+    backup_file.unlink()
+
+
+def create_manual_config_backup(profile_id: str) -> Dict[str, Any]:
+    paths = ensure_profile_dirs(profile_id)
+    cfg_file = paths["config_file"]
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_path = cfg_file.parent / f"{cfg_file.name}.backup.{ts}"
+    counter = 1
+    while backup_path.exists():
+        backup_path = cfg_file.parent / f"{cfg_file.name}.backup.{ts}_{counter}"
+        counter += 1
+    shutil.copy2(cfg_file, backup_path)
+    st = backup_path.stat()
+    return {
+        "filename": backup_path.name,
+        "size_bytes": st.st_size,
+        "modified_at": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+    }
+
+
+def restore_config_backup(profile_id: str, filename: str) -> Dict[str, Any]:
+    backup_file = _resolve_config_backup(profile_id, filename)
     raw_xml = backup_file.read_text(encoding="utf-8")
     return save_raw_config_xml(profile_id, raw_xml)

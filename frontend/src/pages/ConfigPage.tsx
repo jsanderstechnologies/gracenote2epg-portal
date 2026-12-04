@@ -19,6 +19,7 @@ import {
   Check,
 } from 'lucide-react';
 import { api, formatBytes, formatDateTime } from '../api/client';
+import { BackupRestorePanel } from '../components/BackupRestorePanel';
 import type {
   BackupItem,
   GracenoteSettings,
@@ -333,7 +334,7 @@ export const ConfigPage: React.FC<ConfigPageProps> = ({
             {[
               { id: 'visual' as const, label: 'Editor', icon: SlidersHorizontal },
               { id: 'xml' as const, label: 'Raw XML', icon: Code2 },
-              { id: 'backups' as const, label: `Backups (${backups.length})`, icon: History },
+              { id: 'backups' as const, label: `Backup & Restore (${backups.length})`, icon: History },
             ].map((t) => {
               const Icon = t.icon;
               return (
@@ -1042,38 +1043,23 @@ export const ConfigPage: React.FC<ConfigPageProps> = ({
       )}
 
       {subTab === 'backups' && (
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-800">
-            <h2 className="text-base font-semibold text-white">Configuration Backups</h2>
-            <p className="text-xs text-slate-400">
-              Automatically created before configuration saves or schema migrations.
-            </p>
-          </div>
-          {backups.length === 0 ? (
-            <div className="px-5 py-10 text-center text-sm text-slate-400">
-              No configuration backups yet.
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-800">
-              {backups.map((b) => (
-                <div key={b.filename} className="px-5 py-3.5 flex items-center justify-between gap-4">
-                  <div>
-                    <div className="text-sm font-mono text-white">{b.filename}</div>
-                    <div className="text-xs text-slate-400">
-                      {formatBytes(b.size_bytes)} · {formatDateTime(b.modified_at)}
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => handleRestoreBackup(b.filename)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-sky-300 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" /> Restore
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <BackupRestorePanel
+          profileId={profileId}
+          backups={backups}
+          onConfigUpdated={(res) => {
+            setSettings(res.settings);
+            setImageSources(res.image_sources);
+            setRawXml(res.raw_xml);
+            setBackups(res.backups);
+            onConfigSaved();
+          }}
+          onBackupsListUpdated={setBackups}
+          onPortalRestored={() => {
+            onConfigSaved();
+            loadConfig();
+          }}
+          notify={notify}
+        />
       )}
     </div>
   );

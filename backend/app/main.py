@@ -16,6 +16,7 @@ from .database import get_db
 from .profiles import ensure_default_profile
 from .routers import (
     auth_router,
+    backup_router,
     cache_router,
     config_router,
     logs_router,
@@ -65,6 +66,7 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(auth_router.router)
+    app.include_router(backup_router.router)
     app.include_router(profiles_router.router)
     app.include_router(config_router.router)
     app.include_router(runs_router.router)

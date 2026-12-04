@@ -1,6 +1,8 @@
 import type {
   AuthStatus,
   BackupItem,
+  BackupPreviewResponse,
+  BackupRestoreResponse,
   CacheOverview,
   EpgChannel,
   EpgProgramme,
@@ -103,6 +105,61 @@ export const api = {
       `/api/profiles/${encodeURIComponent(profileId)}/config/backups/${encodeURIComponent(filename)}/restore`,
       { method: 'POST' }
     ),
+  createConfigBackup: (profileId: string) =>
+    request<{ created: BackupItem; backups: BackupItem[] }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/config/backups`,
+      { method: 'POST' }
+    ),
+  deleteConfigBackup: (profileId: string, filename: string) =>
+    request<{ deleted: string; backups: BackupItem[] }>(
+      `/api/profiles/${encodeURIComponent(profileId)}/config/backups/${encodeURIComponent(filename)}`,
+      { method: 'DELETE' }
+    ),
+  importConfigXml: async (profileId: string, file: File): Promise<ProfileConfigResponse> => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch(
+      `/api/profiles/${encodeURIComponent(profileId)}/config/import`,
+      { method: 'POST', credentials: 'include', body: fd }
+    );
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new ApiError(res.status, body?.detail || `Import failed (${res.status})`);
+    }
+    return res.json() as Promise<ProfileConfigResponse>;
+  },
+  previewPortalBackup: async (file: File): Promise<BackupPreviewResponse> => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch('/api/backup/preview', {
+      method: 'POST',
+      credentials: 'include',
+      body: fd,
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new ApiError(res.status, body?.detail || `Preview failed (${res.status})`);
+    }
+    return res.json() as Promise<BackupPreviewResponse>;
+  },
+  restorePortalBackup: async (
+    file: File,
+    mode: 'merge' | 'replace'
+  ): Promise<BackupRestoreResponse> => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('mode', mode);
+    const res = await fetch('/api/backup/restore', {
+      method: 'POST',
+      credentials: 'include',
+      body: fd,
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new ApiError(res.status, body?.detail || `Restore failed (${res.status})`);
+    }
+    return res.json() as Promise<BackupRestoreResponse>;
+  },
 
   // Tools
   detectLineup: (postal_code: string, lineupid = 'auto') =>

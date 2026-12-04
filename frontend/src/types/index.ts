@@ -242,3 +242,37 @@ export interface LogTailResponse {
   returned_lines: number;
   lines: string[];
 }
+
+export interface BackupProfilePreview {
+  id: string;
+  name: string;
+  description: string;
+  action: 'update' | 'create';
+  zipcode: string;
+  lineupid: string;
+  days: number;
+  slist_count: number;
+  schedule: {
+    enabled: boolean;
+    cron_expr: string;
+    run_on_startup: boolean;
+    log_level: string;
+    refresh_override: string;
+  };
+}
+
+export interface BackupPreviewResponse {
+  exported_at: string | null;
+  portal_version: string | null;
+  profile_count: number;
+  profiles: BackupProfilePreview[];
+  would_delete_on_replace: string[];
+}
+
+export interface BackupRestoreResponse {
+  mode: 'merge' | 'replace';
+  created: string[];
+  updated: string[];
+  deleted: string[];
+  total_restored: number;
+}
