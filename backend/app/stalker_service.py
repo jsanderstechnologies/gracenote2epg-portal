@@ -165,9 +165,43 @@ def strip_cmd_prefix(cmd: str) -> str:
     return text
 
 
+def _has_empty_stream_param(url: str) -> bool:
+    """Return True if the URL has a query parameter 'stream=' with an empty value (broken XUI create_link)."""
+    qs = parse_qs(urlparse(url).query, keep_blank_values=True)
+    if "stream" in qs:
+        return not any((v or "").strip() for v in qs["stream"])
+    return False
+
+
+def _extract_stream_id(cmd: str, channel_id: str = "") -> str:
+    """Extract numeric stream/channel ID from Stalker cmd string or channel_id."""
+    text = (cmd or "").strip()
+    if text:
+        m = re.search(r"[?&]stream=(\d+)", text)
+        if m:
+            return m.group(1)
+        m = re.search(r"/ch/(\d+)", text)
+        if m:
+            return m.group(1)
+        m = re.search(r"/(\d+)(?:_)?(?:\.(?:ts|m3u8))?(?:\?|$)", text)
+        if m:
+            return m.group(1)
+    cid = re.sub(r"[^0-9]", "", str(channel_id or "").strip())
+    return cid
+
+
+def _inject_stream_id(url: str, stream_id: str) -> str:
+    """Fill an empty 'stream=' query parameter with the known stream_id."""
+    if not stream_id or not _has_empty_stream_param(url):
+        return url
+    return re.sub(r"([?&]stream=)(?=&|$)", rf"\g<1>{stream_id}", url, count=1)
+
+
 def _is_playable_stream_url(url: str, portal_url: str = "") -> bool:
-    """Return True if url is a real HTTP(S) stream URL (not a localhost placeholder)."""
+    """Return True if url is a real HTTP(S) stream URL (not localhost and not missing stream=)."""
     if not url or not url.startswith(("http://", "https://")):
+        return False
+    if _has_empty_stream_param(url):
         return False
     host = (urlparse(url).hostname or "").lower()
     if not host:
@@ -682,16 +716,30 @@ class StalkerClient:
         }
         return parsed, meta
 
-    def create_link(self, cmd: str) -> str:
+    def create_link(self, cmd: str, channel_id: str = "") -> str:
         """Call itv/create_link to obtain a fresh playable stream URL."""
         stripped_cmd = strip_cmd_prefix(cmd)
-        attempts: List[Tuple[str, str]] = [
-            (cmd, "undefined"),
-            (cmd, ""),
-        ]
-        if stripped_cmd and stripped_cmd != cmd:
-            attempts.append((stripped_cmd, ""))
+        stream_id = _extract_stream_id(cmd, channel_id)
 
+        attempts: List[Tuple[str, str]] = []
+
+        def _add_attempt(c: str, fs: str) -> None:
+            pair = (c, fs)
+            if c and pair not in attempts:
+                attempts.append(pair)
+
+        _add_attempt(cmd, "undefined")
+        _add_attempt(cmd, "")
+        if stream_id:
+            # Standard Xtream-UI / XUI.ONE create_link formats when cmd is already a /play/live.php URL
+            _add_attempt(f"ffrt http://localhost/ch/{stream_id}", "undefined")
+            _add_attempt(f"ffrt http://localhost/ch/{stream_id}", "")
+            _add_attempt(f"ffmpeg http://localhost/ch/{stream_id}", "")
+            _add_attempt(f"ffrt http://localhost/ch/{stream_id}_", "")
+        if stripped_cmd and stripped_cmd != cmd:
+            _add_attempt(stripped_cmd, "")
+
+        token_url_missing_stream = ""
         last_candidate = ""
         for cmd_arg, forced_storage in attempts:
             try:
@@ -720,7 +768,14 @@ class StalkerClient:
             normalized = _normalize_stream_url(raw_url, self.config["portal_url"])
             if _is_playable_stream_url(normalized, self.config["portal_url"]):
                 return normalized
+            if _has_empty_stream_param(normalized) and not token_url_missing_stream:
+                token_url_missing_stream = normalized
             last_candidate = normalized
+
+        if token_url_missing_stream and stream_id:
+            repaired = _inject_stream_id(token_url_missing_stream, stream_id)
+            if _is_playable_stream_url(repaired, self.config["portal_url"]):
+                return repaired
         return last_candidate
 
     def test_connection(self) -> Dict[str, Any]:
@@ -766,6 +821,7 @@ def resolve_stalker_stream_url(channel: Dict[str, Any]) -> Tuple[str, Dict[str, 
         raise StalkerError("Channel is not a Stalker stream.")
 
     source_id = parsed["source_id"]
+    channel_id = parsed["channel_id"]
     cmd = parsed["cmd"]
     use_tmp = parsed["use_http_tmp_link"]
 
@@ -819,7 +875,7 @@ def resolve_stalker_stream_url(channel: Dict[str, Any]) -> Tuple[str, Dict[str, 
                         "ts": time.monotonic(),
                     }
 
-            resolved = client.create_link(cmd)
+            resolved = client.create_link(cmd, channel_id=channel_id)
             if _is_playable_stream_url(resolved, portal_url):
                 return resolved, _stream_headers(), stream_mode
             # If cached token yielded empty/localhost link, retry once with fresh handshake

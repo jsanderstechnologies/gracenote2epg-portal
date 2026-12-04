@@ -583,9 +583,11 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
           `Stream OK for "${ch.custom_name || ch.name}" (HTTP ${res.http_status}, ${res.content_type || 'video'}, ${res.bytes_read} B via ${res.used_user_agent}${modeHint})`
         );
       } else {
+        const urlNote = res.resolved_url ? ` | url=${res.resolved_url.slice(0, 160)}` : '';
+        const cmdNote = res.raw_cmd ? ` | cmd=${res.raw_cmd.slice(0, 100)}` : '';
         notify(
           'error',
-          `Stream failed for "${ch.custom_name || ch.name}": ${res.error}${res.resolved_url ? ` (${res.resolved_url.slice(0, 90)})` : ''}`
+          `Stream failed for "${ch.custom_name || ch.name}": ${res.error}${urlNote}${cmdNote}`
         );
       }
     } catch (err) {

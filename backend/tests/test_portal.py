@@ -1396,6 +1396,97 @@ def test_stalker_head_proxy_lavf_fallback_hls_rewrite_and_probe(client, monkeypa
     assert pdata["bytes_read"] == 188
 
 
+def test_stalker_empty_stream_param_recovery(client, monkeypatch):
+    """Verify recovery when Xtream-UI/XUI create_link returns '&stream=&extension=ts&play_token=...'."""
+    from app.stalker_service import (
+        _extract_stream_id,
+        _has_empty_stream_param,
+        _inject_stream_id,
+        _is_playable_stream_url,
+    )
+
+    broken = "http://tv24.site:80/play/live.php?mac=00:1A:79:B6:F3:2E&stream=&extension=ts&play_token=Tp123"
+    assert _has_empty_stream_param(broken) is True
+    assert _is_playable_stream_url(broken, "http://tv24.site/c/") is False
+    repaired = _inject_stream_id(broken, "77889")
+    assert repaired == "http://tv24.site:80/play/live.php?mac=00:1A:79:B6:F3:2E&stream=77889&extension=ts&play_token=Tp123"
+    assert _is_playable_stream_url(repaired, "http://tv24.site/c/") is True
+    assert _extract_stream_id("ffmpeg http://tv24.site:80/play/live.php?mac=00:1A&stream=77889&extension=ts", "99") == "77889"
+    assert _extract_stream_id("ffrt http://localhost/ch/54321_", "99") == "54321"
+    assert _extract_stream_id("auto /media/foo", "54321") == "54321"
+
+    profile_paths("default")["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+
+    class FakeResp:
+        def __init__(self, payload: dict):
+            self.text = json.dumps(payload)
+            self.status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+    def fake_get(self, url, params=None, headers=None, timeout=None, allow_redirects=True):
+        action = (params or {}).get("action")
+        if action == "handshake":
+            return FakeResp({"js": {"token": "TOK_XUI"}})
+        if action == "get_profile":
+            return FakeResp({"js": {"id": "1"}})
+        if action == "get_genres":
+            return FakeResp({"js": [{"id": "1", "title": "USA"}]})
+        if action == "get_all_channels":
+            return FakeResp(
+                {
+                    "js": {
+                        "data": [
+                            {
+                                "id": "77889",
+                                "name": "KGTV HD",
+                                "number": "5.1",
+                                "tv_genre_id": "1",
+                                "cmd": "ffmpeg http://tv24.site:80/play/live.php?mac=00:1A:79:B6:F3:2E&stream=77889&extension=ts",
+                            }
+                        ]
+                    }
+                }
+            )
+        if action == "create_link":
+            cmd_val = (params or {}).get("cmd", "")
+            # Simulate XUI portal returning empty stream= unless cmd matches /ch/<id>
+            if "/ch/77889" in cmd_val:
+                return FakeResp(
+                    {
+                        "js": {
+                            "cmd": "ffmpeg http://tv24.site:80/play/live.php?mac=00:1A:79:B6:F3:2E&stream=77889&extension=ts&play_token=GoodToken99"
+                        }
+                    }
+                )
+            return FakeResp({"js": {"cmd": f"ffmpeg {broken}"}})
+        return FakeResp({"js": {}})
+
+    monkeypatch.setattr("requests.Session.get", fake_get)
+
+    add = client.post(
+        "/api/m3u/sources/stalker",
+        json={
+            "id": "xui-stalker",
+            "name": "XUI Stalker",
+            "portal_url": "http://tv24.site/c/",
+            "mac": "00:1A:79:B6:F3:2E",
+            "stream_mode": "redirect",
+        },
+    )
+    assert add.status_code == 201
+    ch_id = client.get("/api/m3u/channels?source_id=xui-stalker").json()["channels"][0]["id"]
+
+    play = client.get(f"/stalker/play/{ch_id}.ts", follow_redirects=False)
+    assert play.status_code == 302
+    assert (
+        play.headers["location"]
+        == "http://tv24.site:80/play/live.php?mac=00:1A:79:B6:F3:2E&stream=77889&extension=ts&play_token=GoodToken99"
+    )
+
+
+
 
 
 
