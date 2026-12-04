@@ -15,5 +15,7 @@ backend/static/
 *.db
 *.log
 .env
+gracenote2epg-backup-*.json
+gracenote2epg*.xml
 .DS_Store
 Thumbs.db
