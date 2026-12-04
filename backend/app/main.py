@@ -20,6 +20,7 @@ from .routers import (
     cache_router,
     config_router,
     logs_router,
+    m3u_router,
     profiles_router,
     runs_router,
     schedule_router,
@@ -74,7 +75,10 @@ def create_app() -> FastAPI:
     app.include_router(stations_router.router)
     app.include_router(cache_router.router)
     app.include_router(logs_router.router)
+    app.include_router(m3u_router.api_router)
     app.include_router(xmltv_router.epg_api_router)
+    # Register combined /xmltv/combined.xml and /playlist.m3u BEFORE /xmltv/{profile_id}.xml
+    app.include_router(m3u_router.feed_router)
     app.include_router(xmltv_router.feed_router)
 
     settings = get_settings()
@@ -85,7 +89,12 @@ def create_app() -> FastAPI:
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def serve_spa(full_path: str):
-        if full_path.startswith("api/") or full_path.startswith("xmltv"):
+        if (
+            full_path.startswith("api/")
+            or full_path.startswith("xmltv")
+            or full_path.startswith("m3u/")
+            or full_path == "playlist.m3u"
+        ):
             raise HTTPException(status_code=404, detail="Not found")
         if static_dir.is_dir():
             candidate = (static_dir / full_path).resolve()

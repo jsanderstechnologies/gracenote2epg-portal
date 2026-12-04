@@ -4,6 +4,7 @@ import type {
   BackupPreviewResponse,
   BackupRestoreResponse,
   CacheOverview,
+  EpgCatalogProfile,
   EpgChannel,
   EpgProgramme,
   GracenoteSettings,
@@ -11,6 +12,9 @@ import type {
   LineupDetectResult,
   LineupSearchResponse,
   LogTailResponse,
+  M3uChannel,
+  M3uCombinedSummary,
+  M3uSource,
   ProfileConfigResponse,
   ProfileDashboard,
   ProfileSummary,
@@ -306,7 +310,142 @@ export const api = {
       `/api/profiles/${encodeURIComponent(profileId)}/logs/tail?${qs.toString()}`
     );
   },
+
+  // M3U & Multi-Profile Mapping
+  getM3uSummary: () =>
+    request<{ summary: M3uCombinedSummary; sources: M3uSource[] }>('/api/m3u/summary'),
+  addM3uUrlSource: (payload: { id: string; name: string; url: string }) =>
+    request<{ source: M3uSource; sync: { total: number; added: number; updated: number; removed: number } }>(
+      '/api/m3u/sources/url',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  addM3uPasteSource: (payload: { id: string; name: string; content: string }) =>
+    request<{ source: M3uSource; sync: { total: number; added: number; updated: number; removed: number } }>(
+      '/api/m3u/sources/paste',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  uploadM3uSource: async (id: string, name: string, file: File) => {
+    const fd = new FormData();
+    fd.append('id', id);
+    fd.append('name', name);
+    fd.append('file', file);
+    const res = await fetch('/api/m3u/sources/upload', {
+      method: 'POST',
+      credentials: 'include',
+      body: fd,
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new ApiError(res.status, body?.detail || `Upload failed (${res.status})`);
+    }
+    return res.json() as Promise<{
+      source: M3uSource;
+      sync: { total: number; added: number; updated: number; removed: number };
+    }>;
+  },
+  updateM3uSource: (sourceId: string, payload: { name?: string; url?: string; enabled?: boolean }) =>
+    request<M3uSource>(`/api/m3u/sources/${encodeURIComponent(sourceId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  refreshM3uSource: (sourceId: string) =>
+    request<{ source: M3uSource; sync: { total: number; added: number; updated: number; removed: number } }>(
+      `/api/m3u/sources/${encodeURIComponent(sourceId)}/refresh`,
+      { method: 'POST' }
+    ),
+  deleteM3uSource: (sourceId: string) =>
+    request<{ deleted: string }>(`/api/m3u/sources/${encodeURIComponent(sourceId)}`, {
+      method: 'DELETE',
+    }),
+  listM3uChannels: (params: {
+    source_id?: string;
+    group?: string;
+    status?: string;
+    q?: string;
+  } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.source_id) qs.set('source_id', params.source_id);
+    if (params.group) qs.set('group', params.group);
+    if (params.status) qs.set('status', params.status);
+    if (params.q) qs.set('q', params.q);
+    return request<{
+      total: number;
+      filtered: number;
+      groups: string[];
+      channels: M3uChannel[];
+      summary: M3uCombinedSummary;
+    }>(`/api/m3u/channels?${qs.toString()}`);
+  },
+  updateM3uChannel: (
+    channelId: number,
+    payload: {
+      enabled?: boolean;
+      custom_name?: string;
+      custom_logo?: string;
+      custom_chno?: string;
+      custom_group?: string;
+      epg_profile_id?: string | null;
+      epg_channel_id?: string;
+    }
+  ) =>
+    request<{ channel: M3uChannel; summary: M3uCombinedSummary }>(
+      `/api/m3u/channels/${channelId}`,
+      { method: 'PUT', body: JSON.stringify(payload) }
+    ),
+  bulkUpdateM3uChannels: (payload: {
+    channel_ids: number[];
+    enabled?: boolean;
+    clear_mapping?: boolean;
+    epg_profile_id?: string | null;
+  }) =>
+    request<{ updated: number; summary: M3uCombinedSummary }>('/api/m3u/channels/bulk', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  autoMatchM3u: (payload: {
+    source_id?: string | null;
+    profile_ids?: string[];
+    match_by_number?: boolean;
+    overwrite_existing?: boolean;
+  }) =>
+    request<{
+      matched: number;
+      already_mapped: number;
+      unmatched: number;
+      total_scanned: number;
+      summary: M3uCombinedSummary;
+    }>('/api/m3u/auto-match', { method: 'POST', body: JSON.stringify(payload) }),
+  getEpgCatalog: () => request<{ profiles: EpgCatalogProfile[] }>('/api/m3u/epg-catalog'),
 };
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fall through to textarea fallback
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  document.body.appendChild(textarea);
+  textarea.focus();
+  textarea.select();
+  textarea.setSelectionRange(0, text.length);
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  document.body.removeChild(textarea);
+  return ok;
+}
 
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B';

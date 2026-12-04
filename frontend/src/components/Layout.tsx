@@ -13,6 +13,7 @@ import {
   X,
   Layers,
   Activity,
+  ListVideo,
 } from 'lucide-react';
 import type { AuthStatus, ProfileSummary } from '../types';
 
@@ -20,6 +21,7 @@ export type NavTab =
   | 'dashboard'
   | 'config'
   | 'stations'
+  | 'm3u'
   | 'runs'
   | 'schedule'
   | 'guide'
@@ -42,6 +44,7 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: React.ComponentType<{ classN
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'config', label: 'Configuration', icon: SlidersHorizontal },
   { id: 'stations', label: 'Station Picker', icon: Radio },
+  { id: 'm3u', label: 'M3U & Mapping', icon: ListVideo },
   { id: 'runs', label: 'Run & Console', icon: Terminal },
   { id: 'schedule', label: 'Scheduler', icon: Clock },
   { id: 'guide', label: 'EPG Inspector', icon: Tv },

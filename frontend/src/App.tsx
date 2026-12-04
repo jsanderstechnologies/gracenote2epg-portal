@@ -8,6 +8,7 @@ import { ToastContainer, type ToastMessage } from './components/Toast';
 import { DashboardPage } from './pages/DashboardPage';
 import { ConfigPage } from './pages/ConfigPage';
 import { StationsPage } from './pages/StationsPage';
+import { M3uPage } from './pages/M3uPage';
 import { RunsPage } from './pages/RunsPage';
 import { SchedulePage } from './pages/SchedulePage';
 import { GuidePage } from './pages/GuidePage';
@@ -138,6 +139,12 @@ export default function App() {
         )}
         {activeTab === 'stations' && (
           <StationsPage profileId={activeProfileId} notify={notify} />
+        )}
+        {activeTab === 'm3u' && (
+          <M3uPage
+            xmltvKeyRequired={Boolean(authStatus?.xmltv_key_required)}
+            notify={notify}
+          />
         )}
         {activeTab === 'runs' && (
           <RunsPage

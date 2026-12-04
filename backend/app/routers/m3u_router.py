@@ -1,0 +1,323 @@
+"""M3U playlist management, EPG channel mapping API, and combined M3U / XMLTV feed endpoints."""
+
+from __future__ import annotations
+
+import gzip
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
+from pydantic import BaseModel
+
+from ..auth import require_auth, require_xmltv_access
+from ..database import get_db
+from ..m3u_service import (
+    auto_match_m3u_channels,
+    create_or_update_m3u_source,
+    delete_m3u_source,
+    generate_combined_m3u,
+    generate_combined_xmltv,
+    get_all_epg_catalog,
+    get_combined_summary,
+    refresh_m3u_source,
+)
+
+api_router = APIRouter(prefix="/api/m3u", tags=["m3u"], dependencies=[Depends(require_auth)])
+feed_router = APIRouter(tags=["combined-feeds"])
+
+
+class M3uUrlSourceRequest(BaseModel):
+    id: str
+    name: str
+    url: str
+
+
+class M3uPasteSourceRequest(BaseModel):
+    id: str
+    name: str
+    content: str
+
+
+class M3uSourceUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    url: Optional[str] = None
+    enabled: Optional[bool] = None
+
+
+class M3uChannelUpdateRequest(BaseModel):
+    enabled: Optional[bool] = None
+    custom_name: Optional[str] = None
+    custom_logo: Optional[str] = None
+    custom_chno: Optional[str] = None
+    custom_group: Optional[str] = None
+    epg_profile_id: Optional[str] = None
+    epg_channel_id: Optional[str] = None
+    sort_order: Optional[int] = None
+
+
+class M3uBulkUpdateRequest(BaseModel):
+    channel_ids: List[int]
+    enabled: Optional[bool] = None
+    clear_mapping: bool = False
+    epg_profile_id: Optional[str] = None
+
+
+class AutoMatchRequest(BaseModel):
+    source_id: Optional[str] = None
+    profile_ids: Optional[List[str]] = None
+    match_by_number: bool = True
+    overwrite_existing: bool = False
+
+
+# ----- Authenticated Management API -----
+
+
+@api_router.get("/summary")
+def m3u_summary():
+    return {
+        "summary": get_combined_summary(),
+        "sources": get_db().list_m3u_sources(),
+    }
+
+
+@api_router.get("/sources")
+def list_sources():
+    return {"sources": get_db().list_m3u_sources()}
+
+
+@api_router.post("/sources/url", status_code=201)
+def add_url_source(payload: M3uUrlSourceRequest):
+    try:
+        return create_or_update_m3u_source(
+            source_id=payload.id,
+            name=payload.name,
+            source_type="url",
+            url=payload.url,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to fetch M3U URL: {exc}") from exc
+
+
+@api_router.post("/sources/paste", status_code=201)
+def add_paste_source(payload: M3uPasteSourceRequest):
+    try:
+        return create_or_update_m3u_source(
+            source_id=payload.id,
+            name=payload.name,
+            source_type="upload",
+            raw_content=payload.content,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@api_router.post("/sources/upload", status_code=201)
+async def upload_m3u_source(
+    id: str = Form(...),
+    name: str = Form(...),
+    file: UploadFile = File(...),
+):
+    raw = await file.read()
+    try:
+        text = raw.decode("utf-8", errors="replace")
+        return create_or_update_m3u_source(
+            source_id=id,
+            name=name,
+            source_type="upload",
+            raw_content=text,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@api_router.put("/sources/{source_id}")
+def update_source(source_id: str, payload: M3uSourceUpdateRequest):
+    updated = get_db().update_m3u_source(
+        source_id=source_id,
+        name=payload.name,
+        url=payload.url,
+        enabled=payload.enabled,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"M3U source '{source_id}' not found")
+    return updated
+
+
+@api_router.post("/sources/{source_id}/refresh")
+def refresh_source(source_id: str):
+    try:
+        return refresh_m3u_source(source_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to refresh M3U URL: {exc}") from exc
+
+
+@api_router.delete("/sources/{source_id}")
+def remove_source(source_id: str):
+    try:
+        delete_m3u_source(source_id)
+        return {"deleted": source_id}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@api_router.get("/channels")
+def list_channels(
+    source_id: Optional[str] = Query(default=None),
+    group: str = Query(default=""),
+    status: str = Query(default="all"),  # all | mapped | unmapped | disabled
+    q: str = Query(default=""),
+):
+    all_ch = get_db().list_m3u_channels(source_id=source_id)
+    groups = sorted(
+        {
+            (c.get("custom_group") or c.get("group_title") or "").strip()
+            for c in all_ch
+            if (c.get("custom_group") or c.get("group_title") or "").strip()
+        }
+    )
+
+    q_low = q.strip().lower()
+    grp = group.strip()
+    filtered = []
+    for ch in all_ch:
+        is_mapped = bool(ch.get("epg_profile_id") and ch.get("epg_channel_id"))
+        if status == "mapped" and not is_mapped:
+            continue
+        if status == "unmapped" and is_mapped:
+            continue
+        if status == "disabled" and ch["enabled"]:
+            continue
+        ch_group = (ch.get("custom_group") or ch.get("group_title") or "").strip()
+        if grp and ch_group != grp:
+            continue
+        if q_low:
+            hay = " ".join(
+                [
+                    ch.get("name", ""),
+                    ch.get("custom_name", ""),
+                    ch.get("tvg_id", ""),
+                    ch.get("tvg_chno", ""),
+                    ch.get("custom_chno", ""),
+                    ch_group,
+                    ch.get("epg_profile_id") or "",
+                    ch.get("epg_channel_id") or "",
+                ]
+            ).lower()
+            if q_low not in hay:
+                continue
+        filtered.append(ch)
+
+    return {
+        "total": len(all_ch),
+        "filtered": len(filtered),
+        "groups": groups,
+        "channels": filtered,
+        "summary": get_combined_summary(),
+    }
+
+
+@api_router.put("/channels/{channel_id}")
+def update_channel(channel_id: int, payload: M3uChannelUpdateRequest):
+    updates = payload.model_dump(exclude_unset=True)
+    # Validate profile exists if setting epg_profile_id
+    pid = updates.get("epg_profile_id")
+    if pid:
+        if not get_db().get_profile(pid):
+            raise HTTPException(status_code=400, detail=f"EPG profile '{pid}' not found")
+    updated = get_db().update_m3u_channel(channel_id, updates)
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"Channel {channel_id} not found")
+    return {"channel": updated, "summary": get_combined_summary()}
+
+
+@api_router.post("/channels/bulk")
+def bulk_update_channels(payload: M3uBulkUpdateRequest):
+    updates: Dict[str, Any] = {}
+    if payload.enabled is not None:
+        updates["enabled"] = payload.enabled
+    if payload.clear_mapping:
+        updates["epg_profile_id"] = None
+        updates["epg_channel_id"] = ""
+    elif payload.epg_profile_id is not None:
+        if payload.epg_profile_id and not get_db().get_profile(payload.epg_profile_id):
+            raise HTTPException(status_code=400, detail=f"EPG profile '{payload.epg_profile_id}' not found")
+        updates["epg_profile_id"] = payload.epg_profile_id or None
+
+    changed = get_db().bulk_update_m3u_channels(payload.channel_ids, updates)
+    return {"updated": changed, "summary": get_combined_summary()}
+
+
+@api_router.post("/auto-match")
+def run_auto_match(payload: AutoMatchRequest):
+    result = auto_match_m3u_channels(
+        source_id=payload.source_id or None,
+        profile_ids=payload.profile_ids,
+        match_by_number=payload.match_by_number,
+        overwrite_existing=payload.overwrite_existing,
+    )
+    return {**result, "summary": get_combined_summary()}
+
+
+@api_router.get("/epg-catalog")
+def epg_catalog():
+    return get_all_epg_catalog()
+
+
+# ----- Public Combined M3U & Combined XMLTV Feeds -----
+
+
+def _build_epg_url(request: Request) -> str:
+    base = str(request.base_url).rstrip("/")
+    key = request.query_params.get("key")
+    suffix = f"?key={key}" if key else ""
+    return f"{base}/xmltv/combined.xml{suffix}"
+
+
+@feed_router.get("/playlist.m3u", dependencies=[Depends(require_xmltv_access)])
+@feed_router.get("/m3u/combined.m3u", dependencies=[Depends(require_xmltv_access)])
+def serve_combined_m3u(request: Request):
+    m3u_text = generate_combined_m3u(epg_url=_build_epg_url(request))
+    return Response(
+        content=m3u_text,
+        media_type="audio/x-mpegurl; charset=utf-8",
+        headers={
+            "Content-Disposition": 'inline; filename="playlist.m3u"',
+            "Cache-Control": "no-cache",
+        },
+    )
+
+
+@feed_router.get("/xmltv/combined.xml", dependencies=[Depends(require_xmltv_access)])
+def serve_combined_xmltv(scope: str = Query(default="mapped")):
+    if scope not in ("mapped", "all"):
+        raise HTTPException(status_code=400, detail="scope must be 'mapped' or 'all'")
+    xml_bytes = generate_combined_xmltv(scope=scope)
+    return Response(
+        content=xml_bytes,
+        media_type="application/xml; charset=utf-8",
+        headers={
+            "Content-Disposition": 'inline; filename="combined.xml"',
+            "Cache-Control": "no-cache",
+        },
+    )
+
+
+@feed_router.get("/xmltv/combined.xml.gz", dependencies=[Depends(require_xmltv_access)])
+def serve_combined_xmltv_gz(scope: str = Query(default="mapped")):
+    if scope not in ("mapped", "all"):
+        raise HTTPException(status_code=400, detail="scope must be 'mapped' or 'all'")
+    xml_bytes = generate_combined_xmltv(scope=scope)
+    compressed = gzip.compress(xml_bytes, compresslevel=6)
+    return Response(
+        content=compressed,
+        media_type="application/gzip",
+        headers={
+            "Content-Disposition": 'inline; filename="combined.xml.gz"',
+            "Cache-Control": "no-cache",
+        },
+    )

@@ -1,0 +1,562 @@
+"""M3U playlist parsing, multi-profile EPG auto-matching, and combined M3U + XMLTV generation."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import re
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from xml.sax.saxutils import escape as xml_escape
+
+import requests
+
+from .database import get_db
+from .profiles import profile_paths, validate_profile_id
+from .settings import get_settings
+from .xmltv_service import browse_xmltv_channels
+
+SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+ATTR_RE = re.compile(r'([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s,]+))')
+NOISE_WORDS_RE = re.compile(
+    r"\b(hd|sd|fhd|uhd|4k|hdtv|dt|tv|east|west|us|usa|ca|can|uk|live|backup|hevc|60fps)\b",
+    re.IGNORECASE,
+)
+
+M3U_FETCH_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; Gracenote2EPG-Portal/1.4)",
+    "Accept": "*/*",
+}
+
+
+def validate_source_id(source_id: str) -> str:
+    clean = re.sub(r"[^a-z0-9_-]+", "-", (source_id or "").strip().lower()).strip("-_")
+    if not clean or not SOURCE_ID_RE.match(clean):
+        raise ValueError(
+            "Source ID must start with a lowercase letter or digit and contain only "
+            "lowercase letters, digits, hyphens, or underscores (max 48 chars)."
+        )
+    return clean
+
+
+def _m3u_storage_dir() -> Path:
+    d = get_settings().portal_dir / "m3u"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _m3u_file_path(source_id: str) -> Path:
+    validate_source_id(source_id)
+    return _m3u_storage_dir() / f"{source_id}.m3u"
+
+
+def _make_channel_key(tvg_id: str, stream_url: str, name: str) -> str:
+    """Stable identifier so re-importing/refreshing preserves user EPG mappings."""
+    seed = f"{stream_url.strip()}|{tvg_id.strip().lower()}|{name.strip().lower()}"
+    return hashlib.sha1(seed.encode("utf-8")).hexdigest()[:16]
+
+
+def parse_m3u_content(raw_text: str) -> List[Dict[str, Any]]:
+    """Parse an M3U/M3U8 playlist into structured channel dicts."""
+    if not raw_text or not raw_text.strip():
+        raise ValueError("M3U playlist is empty.")
+
+    lines = raw_text.splitlines()
+    channels: List[Dict[str, Any]] = []
+    pending_extinf: Optional[str] = None
+    pending_extras: List[str] = []
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.upper().startswith("#EXTM3U"):
+            continue
+        if line.startswith("#EXTINF:"):
+            pending_extinf = line
+            pending_extras = []
+            continue
+        if line.startswith("#"):
+            # Preserve player hints like #EXTVLCOPT: or #KODIPROP:
+            if pending_extinf is not None and (
+                line.upper().startswith("#EXTVLCOPT:")
+                or line.upper().startswith("#KODIPROP:")
+                or line.upper().startswith("#EXTGRP:")
+            ):
+                pending_extras.append(line)
+            continue
+
+        # Non-comment line = stream URL
+        stream_url = line
+        attrs: Dict[str, str] = {}
+        display_name = ""
+
+        if pending_extinf is not None:
+            # Split header vs trailing comma display name safely (ignoring commas inside quotes)
+            in_quotes = False
+            quote_char = ""
+            split_idx = -1
+            for i, ch in enumerate(pending_extinf):
+                if ch in ('"', "'"):
+                    if not in_quotes:
+                        in_quotes = True
+                        quote_char = ch
+                    elif ch == quote_char:
+                        in_quotes = False
+                elif ch == "," and not in_quotes:
+                    split_idx = i
+                    break
+
+            header_part = pending_extinf[:split_idx] if split_idx != -1 else pending_extinf
+            display_name = pending_extinf[split_idx + 1 :].strip() if split_idx != -1 else ""
+
+            for m in ATTR_RE.finditer(header_part):
+                k = m.group(1).lower()
+                v = m.group(2) if m.group(2) is not None else (
+                    m.group(3) if m.group(3) is not None else (m.group(4) or "")
+                )
+                attrs[k] = v.strip()
+
+        extgrp = ""
+        cleaned_extras: List[str] = []
+        for ex in pending_extras:
+            if ex.upper().startswith("#EXTGRP:"):
+                extgrp = ex.split(":", 1)[1].strip()
+            else:
+                cleaned_extras.append(ex)
+
+        tvg_id = attrs.get("tvg-id") or attrs.get("channel-id") or ""
+        tvg_name = attrs.get("tvg-name") or ""
+        tvg_logo = attrs.get("tvg-logo") or ""
+        tvg_chno = attrs.get("tvg-chno") or attrs.get("channel-number") or attrs.get("ch-number") or ""
+        group_title = attrs.get("group-title") or extgrp or ""
+        name = display_name or tvg_name or tvg_id or stream_url
+
+        channels.append(
+            {
+                "channel_key": _make_channel_key(tvg_id, stream_url, name),
+                "name": name,
+                "tvg_id": tvg_id,
+                "tvg_name": tvg_name,
+                "tvg_logo": tvg_logo,
+                "tvg_chno": tvg_chno,
+                "group_title": group_title,
+                "stream_url": stream_url,
+                "extra_lines": cleaned_extras,
+            }
+        )
+        pending_extinf = None
+        pending_extras = []
+
+    if not channels:
+        raise ValueError("No channels found in M3U playlist.")
+    return channels
+
+
+def fetch_m3u_from_url(url: str, timeout: int = 20) -> str:
+    clean_url = (url or "").strip()
+    if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
+        raise ValueError("M3U URL must start with http:// or https://")
+    resp = requests.get(clean_url, headers=M3U_FETCH_HEADERS, timeout=timeout)
+    if resp.status_code != 200:
+        raise RuntimeError(f"M3U URL returned HTTP {resp.status_code}")
+    return resp.text
+
+
+def create_or_update_m3u_source(
+    source_id: str,
+    name: str,
+    source_type: str,
+    url: str = "",
+    raw_content: Optional[str] = None,
+) -> Dict[str, Any]:
+    clean_id = validate_source_id(source_id)
+    if source_type == "url":
+        text = fetch_m3u_from_url(url)
+    else:
+        if not raw_content:
+            raise ValueError("M3U content is required for uploaded/pasted playlists.")
+        text = raw_content
+
+    parsed = parse_m3u_content(text)
+    _m3u_file_path(clean_id).write_text(text, encoding="utf-8")
+
+    db = get_db()
+    db.upsert_m3u_source(
+        source_id=clean_id,
+        name=(name or clean_id).strip(),
+        source_type=source_type,
+        url=url.strip(),
+        enabled=True,
+    )
+    sync_stats = db.sync_m3u_channels(clean_id, parsed)
+    source = db.get_m3u_source(clean_id)
+    return {"source": source, "sync": sync_stats}
+
+
+def refresh_m3u_source(source_id: str) -> Dict[str, Any]:
+    db = get_db()
+    src = db.get_m3u_source(source_id)
+    if not src:
+        raise FileNotFoundError(f"M3U source '{source_id}' not found")
+    if src["source_type"] != "url" or not src.get("url"):
+        raise ValueError("Only URL-based M3U sources can be refreshed automatically.")
+    text = fetch_m3u_from_url(src["url"])
+    parsed = parse_m3u_content(text)
+    _m3u_file_path(source_id).write_text(text, encoding="utf-8")
+    sync_stats = db.sync_m3u_channels(source_id, parsed)
+    return {"source": db.get_m3u_source(source_id), "sync": sync_stats}
+
+
+def delete_m3u_source(source_id: str) -> None:
+    db = get_db()
+    if not db.delete_m3u_source(source_id):
+        raise FileNotFoundError(f"M3U source '{source_id}' not found")
+    p = _m3u_file_path(source_id)
+    if p.exists():
+        p.unlink(missing_ok=True)
+
+
+def get_all_epg_catalog() -> Dict[str, Any]:
+    """Return all available EPG channels grouped by profile_id."""
+    db = get_db()
+    profiles = db.list_profiles()
+    catalog: List[Dict[str, Any]] = []
+    for prof in profiles:
+        pid = prof["id"]
+        channels = browse_xmltv_channels(pid)
+        catalog.append(
+            {
+                "profile_id": pid,
+                "profile_name": prof["name"],
+                "channel_count": len(channels),
+                "channels": channels,
+            }
+        )
+    return {"profiles": catalog}
+
+
+def _norm_token(text: str) -> str:
+    s = (text or "").lower().strip()
+    s = NOISE_WORDS_RE.sub(" ", s)
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def _norm_chno(val: str) -> str:
+    s = (val or "").strip()
+    if not s:
+        return ""
+    # Normalize "05.1" -> "5.1", "5.0" -> "5"
+    try:
+        f = float(s)
+        if f.is_integer():
+            return str(int(f))
+        return str(f)
+    except ValueError:
+        return s.lstrip("0") or s
+
+
+def auto_match_m3u_channels(
+    source_id: Optional[str] = None,
+    profile_ids: Optional[List[str]] = None,
+    match_by_number: bool = True,
+    overwrite_existing: bool = False,
+) -> Dict[str, Any]:
+    """Automatically match M3U channels against EPG channels from one or more profiles."""
+    db = get_db()
+    all_profiles = [p["id"] for p in db.list_profiles()]
+    target_profiles = [pid for pid in (profile_ids or all_profiles) if pid in all_profiles]
+
+    # Build lookup indexes across target profiles in priority order
+    by_exact_id: Dict[str, Tuple[str, str]] = {}
+    by_callsign: Dict[str, Tuple[str, str]] = {}
+    by_name: Dict[str, Tuple[str, str]] = {}
+    by_chno: Dict[str, Tuple[str, str]] = {}
+
+    for pid in target_profiles:
+        for ch in browse_xmltv_channels(pid):
+            cid = ch["channel_id"]
+            sid = ch["station_id"]
+            target = (pid, cid)
+            by_exact_id.setdefault(cid.lower(), target)
+            by_exact_id.setdefault(sid.lower(), target)
+
+            cs_norm = _norm_token(ch.get("call_sign", ""))
+            if cs_norm and len(cs_norm) >= 2:
+                by_callsign.setdefault(cs_norm, target)
+
+            for dn in ch.get("display_names", []):
+                dn_norm = _norm_token(dn)
+                if dn_norm and len(dn_norm) >= 2:
+                    by_name.setdefault(dn_norm, target)
+
+            chno = _norm_chno(ch.get("channel_number", ""))
+            if chno:
+                by_chno.setdefault(chno, target)
+
+    channels = db.list_m3u_channels(source_id=source_id)
+    matched = 0
+    already_mapped = 0
+    unmatched = 0
+
+    for ch in channels:
+        if not overwrite_existing and ch.get("epg_profile_id") and ch.get("epg_channel_id"):
+            already_mapped += 1
+            continue
+
+        found: Optional[Tuple[str, str]] = None
+
+        # 1. Exact tvg-id match
+        tid = (ch.get("tvg_id") or "").strip().lower()
+        if tid:
+            found = by_exact_id.get(tid) or by_exact_id.get(tid.split(".")[0])
+
+        # 2. Normalized display name / tvg-name against EPG callsign or display name
+        if not found:
+            for candidate in (ch.get("custom_name"), ch.get("name"), ch.get("tvg_name"), ch.get("tvg_id")):
+                tok = _norm_token(candidate or "")
+                if not tok or len(tok) < 2:
+                    continue
+                if tok in by_callsign:
+                    found = by_callsign[tok]
+                    break
+                if tok in by_name:
+                    found = by_name[tok]
+                    break
+
+        # 3. Optional channel number match (e.g. OTA HDHomeRun -> OTA lineup)
+        if not found and match_by_number:
+            cno = _norm_chno(ch.get("custom_chno") or ch.get("tvg_chno") or "")
+            if cno and cno in by_chno:
+                found = by_chno[cno]
+
+        if found:
+            db.update_m3u_channel(
+                ch["id"],
+                {"epg_profile_id": found[0], "epg_channel_id": found[1]},
+            )
+            matched += 1
+        else:
+            unmatched += 1
+
+    return {
+        "matched": matched,
+        "already_mapped": already_mapped,
+        "unmatched": unmatched,
+        "total_scanned": len(channels),
+    }
+
+
+def combined_channel_id(profile_id: str, epg_channel_id: str) -> str:
+    """Collision-free XMLTV channel ID shared between /playlist.m3u and /xmltv/combined.xml."""
+    return f"{profile_id}.{epg_channel_id}"
+
+
+def _sort_m3u_output_channels(channels: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _key(ch: Dict[str, Any]):
+        chno = (ch.get("custom_chno") or ch.get("tvg_chno") or "").strip()
+        try:
+            return (0, float(chno), ch.get("sort_order", 0), ch.get("id", 0))
+        except ValueError:
+            return (1, 0.0, ch.get("sort_order", 0), ch.get("id", 0))
+
+    return sorted(channels, key=_key)
+
+
+def _escape_m3u_attr(value: str) -> str:
+    return (value or "").replace('"', "'").replace("\r", " ").replace("\n", " ").strip()
+
+
+def _epg_icon_lookup(profile_ids: set[str]) -> Dict[Tuple[str, str], str]:
+    icons: Dict[Tuple[str, str], str] = {}
+    for pid in profile_ids:
+        for ch in browse_xmltv_channels(pid):
+            if ch.get("icon"):
+                icons[(pid, ch["channel_id"])] = ch["icon"]
+    return icons
+
+
+def get_combined_summary() -> Dict[str, Any]:
+    db = get_db()
+    sources = db.list_m3u_sources()
+    enabled_channels = db.list_m3u_channels(only_enabled_sources=True, only_enabled_channels=True)
+    mapped_channels = [
+        c for c in enabled_channels if c.get("epg_profile_id") and c.get("epg_channel_id")
+    ]
+    linked_profiles = sorted({c["epg_profile_id"] for c in mapped_channels if c.get("epg_profile_id")})
+    return {
+        "sources_count": len(sources),
+        "enabled_sources_count": sum(1 for s in sources if s["enabled"]),
+        "enabled_channels_count": len(enabled_channels),
+        "mapped_channels_count": len(mapped_channels),
+        "unmapped_channels_count": len(enabled_channels) - len(mapped_channels),
+        "linked_profiles": linked_profiles,
+    }
+
+
+def generate_combined_m3u(epg_url: str = "") -> str:
+    """Build custom combined M3U playlist from all enabled M3U sources & channels."""
+    db = get_db()
+    channels = _sort_m3u_output_channels(
+        db.list_m3u_channels(only_enabled_sources=True, only_enabled_channels=True)
+    )
+    mapped_profiles = {
+        c["epg_profile_id"] for c in channels if c.get("epg_profile_id") and c.get("epg_channel_id")
+    }
+    epg_icons = _epg_icon_lookup(mapped_profiles)
+
+    header = f'#EXTM3U url-tvg="{_escape_m3u_attr(epg_url)}" x-tvg-url="{_escape_m3u_attr(epg_url)}"' if epg_url else "#EXTM3U"
+    lines = [header]
+
+    for ch in channels:
+        pid = ch.get("epg_profile_id")
+        epg_cid = (ch.get("epg_channel_id") or "").strip()
+        tvg_id = combined_channel_id(pid, epg_cid) if (pid and epg_cid) else (ch.get("tvg_id") or "")
+
+        name = (ch.get("custom_name") or ch.get("name") or "").strip()
+        chno = (ch.get("custom_chno") or ch.get("tvg_chno") or "").strip()
+        group = (ch.get("custom_group") or ch.get("group_title") or ch.get("source_name") or "").strip()
+        logo = (ch.get("custom_logo") or ch.get("tvg_logo") or "").strip()
+        if not logo and pid and epg_cid:
+            logo = epg_icons.get((pid, epg_cid), "")
+
+        attr_parts = []
+        if tvg_id:
+            attr_parts.append(f'tvg-id="{_escape_m3u_attr(tvg_id)}"')
+        if name:
+            attr_parts.append(f'tvg-name="{_escape_m3u_attr(name)}"')
+        if chno:
+            attr_parts.append(f'tvg-chno="{_escape_m3u_attr(chno)}"')
+            attr_parts.append(f'channel-number="{_escape_m3u_attr(chno)}"')
+        if logo:
+            attr_parts.append(f'tvg-logo="{_escape_m3u_attr(logo)}"')
+        if group:
+            attr_parts.append(f'group-title="{_escape_m3u_attr(group)}"')
+
+        attr_str = (" " + " ".join(attr_parts)) if attr_parts else ""
+        lines.append(f"#EXTINF:-1{attr_str},{name}")
+        for extra in ch.get("extra_lines") or []:
+            if extra.strip():
+                lines.append(extra.strip())
+        lines.append(ch["stream_url"])
+
+    return "\n".join(lines) + "\n"
+
+
+def generate_combined_xmltv(scope: str = "mapped") -> bytes:
+    """Build combined XMLTV guide matching mapped M3U channels (or merging all profiles)."""
+    db = get_db()
+    enabled_channels = db.list_m3u_channels(only_enabled_sources=True, only_enabled_channels=True)
+    mapped_channels = [
+        c for c in enabled_channels if c.get("epg_profile_id") and c.get("epg_channel_id")
+    ]
+
+    use_all = scope == "all" or len(mapped_channels) == 0
+
+    buf = io.BytesIO()
+    buf.write(b'<?xml version="1.0" encoding="UTF-8"?>\n')
+    buf.write(b'<tv generator-info-name="gracenote2epg-portal-combined">\n')
+
+    if use_all:
+        # Merge every profile that has an xmltv.xml
+        profiles = db.list_profiles()
+        channel_chunks: List[bytes] = []
+        prog_chunks: List[bytes] = []
+
+        for prof in profiles:
+            pid = prof["id"]
+            xml_path = profile_paths(pid)["xmltv_file"]
+            if not xml_path.exists():
+                continue
+            try:
+                for _, elem in ET.iterparse(str(xml_path), events=("end",)):
+                    if elem.tag == "channel":
+                        orig_id = elem.attrib.get("id", "")
+                        elem.attrib["id"] = combined_channel_id(pid, orig_id)
+                        channel_chunks.append(ET.tostring(elem, encoding="utf-8"))
+                        elem.clear()
+                    elif elem.tag == "programme":
+                        orig_ch = elem.attrib.get("channel", "")
+                        elem.attrib["channel"] = combined_channel_id(pid, orig_ch)
+                        prog_chunks.append(ET.tostring(elem, encoding="utf-8"))
+                        elem.clear()
+            except ET.ParseError:
+                continue
+
+        for chunk in channel_chunks:
+            buf.write(b"  ")
+            buf.write(chunk)
+            buf.write(b"\n")
+        for chunk in prog_chunks:
+            buf.write(b"  ")
+            buf.write(chunk)
+            buf.write(b"\n")
+    else:
+        # Collect unique (profile_id, epg_channel_id) pairs + preferred M3U display overrides
+        wanted_by_profile: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        for ch in _sort_m3u_output_channels(mapped_channels):
+            pid = ch["epg_profile_id"]
+            ecid = ch["epg_channel_id"]
+            wanted_by_profile.setdefault(pid, {}).setdefault(ecid, ch)
+
+        channel_chunks = []
+        prog_chunks = []
+
+        for pid, wanted_map in wanted_by_profile.items():
+            try:
+                validate_profile_id(pid)
+                xml_path = profile_paths(pid)["xmltv_file"]
+            except ValueError:
+                continue
+            if not xml_path.exists():
+                continue
+
+            try:
+                for _, elem in ET.iterparse(str(xml_path), events=("end",)):
+                    if elem.tag == "channel":
+                        orig_id = elem.attrib.get("id", "")
+                        if orig_id in wanted_map:
+                            m3u_ch = wanted_map[orig_id]
+                            new_id = combined_channel_id(pid, orig_id)
+                            elem.attrib["id"] = new_id
+
+                            # Prepend custom M3U display name / channel number if overridden
+                            custom_name = (m3u_ch.get("custom_name") or "").strip()
+                            custom_chno = (m3u_ch.get("custom_chno") or "").strip()
+                            if custom_name:
+                                dn = ET.Element("display-name")
+                                dn.text = custom_name
+                                elem.insert(0, dn)
+                            if custom_chno:
+                                dn_no = ET.Element("display-name")
+                                dn_no.text = custom_chno
+                                elem.append(dn_no)
+                            custom_logo = (m3u_ch.get("custom_logo") or m3u_ch.get("tvg_logo") or "").strip()
+                            if custom_logo and elem.find("icon") is None:
+                                ic = ET.Element("icon")
+                                ic.attrib["src"] = custom_logo
+                                elem.append(ic)
+
+                            channel_chunks.append(ET.tostring(elem, encoding="utf-8"))
+                        elem.clear()
+                    elif elem.tag == "programme":
+                        orig_ch = elem.attrib.get("channel", "")
+                        if orig_ch in wanted_map:
+                            elem.attrib["channel"] = combined_channel_id(pid, orig_ch)
+                            prog_chunks.append(ET.tostring(elem, encoding="utf-8"))
+                        elem.clear()
+            except ET.ParseError:
+                continue
+
+        for chunk in channel_chunks:
+            buf.write(b"  ")
+            buf.write(chunk)
+            buf.write(b"\n")
+        for chunk in prog_chunks:
+            buf.write(b"  ")
+            buf.write(chunk)
+            buf.write(b"\n")
+
+    buf.write(b"</tv>\n")
+    return buf.getvalue()

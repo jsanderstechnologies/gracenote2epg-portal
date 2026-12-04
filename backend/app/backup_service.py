@@ -57,12 +57,49 @@ def export_portal_backup(profile_id: Optional[str] = None) -> Dict[str, Any]:
             }
         )
 
+    exported_m3u: List[Dict[str, Any]] = []
+    if not profile_id:
+        for src in db.list_m3u_sources():
+            sid = src["id"]
+            chs = db.list_m3u_channels(source_id=sid)
+            exported_m3u.append(
+                {
+                    "id": sid,
+                    "name": src["name"],
+                    "source_type": src["source_type"],
+                    "url": src.get("url", ""),
+                    "enabled": bool(src["enabled"]),
+                    "channels": [
+                        {
+                            "channel_key": c["channel_key"],
+                            "enabled": bool(c["enabled"]),
+                            "name": c["name"],
+                            "custom_name": c["custom_name"],
+                            "tvg_id": c["tvg_id"],
+                            "tvg_name": c["tvg_name"],
+                            "tvg_logo": c["tvg_logo"],
+                            "custom_logo": c["custom_logo"],
+                            "tvg_chno": c["tvg_chno"],
+                            "custom_chno": c["custom_chno"],
+                            "group_title": c["group_title"],
+                            "custom_group": c["custom_group"],
+                            "stream_url": c["stream_url"],
+                            "extra_lines": c["extra_lines"],
+                            "epg_profile_id": c["epg_profile_id"],
+                            "epg_channel_id": c["epg_channel_id"],
+                        }
+                        for c in chs
+                    ],
+                }
+            )
+
     return {
         "format": BACKUP_FORMAT,
         "schema_version": BACKUP_SCHEMA_VERSION,
         "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "portal_version": portal_version,
         "profiles": exported_profiles,
+        "m3u_sources": exported_m3u,
     }
 
 
@@ -155,12 +192,17 @@ def parse_and_validate_backup(raw_bytes: bytes) -> Dict[str, Any]:
             }
         )
 
+    raw_m3u = payload.get("m3u_sources") or []
+    if not isinstance(raw_m3u, list):
+        raw_m3u = []
+
     return {
         "format": BACKUP_FORMAT,
         "schema_version": BACKUP_SCHEMA_VERSION,
         "exported_at": payload.get("exported_at"),
         "portal_version": payload.get("portal_version"),
         "profiles": validated_profiles,
+        "m3u_sources": raw_m3u,
     }
 
 
@@ -251,6 +293,52 @@ def restore_portal_backup(raw_bytes: bytes, mode: str = "merge") -> Dict[str, An
                 delete_existing_profile(epid)
                 deleted.append(epid)
 
+    # Restore optional M3U sources & channel mappings if included in backup
+    restored_m3u = 0
+    for src in parsed.get("m3u_sources") or []:
+        if not isinstance(src, dict) or not src.get("id"):
+            continue
+        sid = str(src["id"]).strip().lower()
+        db.upsert_m3u_source(
+            source_id=sid,
+            name=str(src.get("name") or sid),
+            source_type=str(src.get("source_type") or "upload"),
+            url=str(src.get("url") or ""),
+            enabled=bool(src.get("enabled", True)),
+        )
+        chs = src.get("channels") or []
+        if isinstance(chs, list) and chs:
+            # Ensure referenced epg_profile_id exists so FK succeeds
+            valid_pids = {p["id"] for p in db.list_profiles()}
+            clean_chs = []
+            for c in chs:
+                if not isinstance(c, dict) or not c.get("stream_url"):
+                    continue
+                c_copy = dict(c)
+                if c_copy.get("epg_profile_id") not in valid_pids:
+                    c_copy["epg_profile_id"] = None
+                    c_copy["epg_channel_id"] = ""
+                clean_chs.append(c_copy)
+            db.sync_m3u_channels(sid, clean_chs)
+            # Re-apply custom overrides & EPG mappings for restored rows
+            live_rows = {r["channel_key"]: r["id"] for r in db.list_m3u_channels(source_id=sid)}
+            for c in clean_chs:
+                row_id = live_rows.get(c.get("channel_key"))
+                if row_id is not None:
+                    db.update_m3u_channel(
+                        row_id,
+                        {
+                            "enabled": c.get("enabled", True),
+                            "custom_name": c.get("custom_name", ""),
+                            "custom_logo": c.get("custom_logo", ""),
+                            "custom_chno": c.get("custom_chno", ""),
+                            "custom_group": c.get("custom_group", ""),
+                            "epg_profile_id": c.get("epg_profile_id"),
+                            "epg_channel_id": c.get("epg_channel_id", ""),
+                        },
+                    )
+        restored_m3u += 1
+
     get_scheduler().reload()
 
     return {
@@ -259,4 +347,5 @@ def restore_portal_backup(raw_bytes: bytes, mode: str = "merge") -> Dict[str, An
         "updated": updated,
         "deleted": deleted,
         "total_restored": len(created) + len(updated),
+        "m3u_sources_restored": restored_m3u,
     }

@@ -1,0 +1,1147 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ListVideo,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Wand2,
+  Copy,
+  Check,
+  Download,
+  Search,
+  Link2,
+  Upload,
+  FileText,
+  X,
+  CheckCircle2,
+  AlertCircle,
+  Loader2,
+  Edit3,
+  Unlink,
+  ChevronLeft,
+  ChevronRight,
+} from 'lucide-react';
+import { api, copyToClipboard, formatDateTime } from '../api/client';
+import type {
+  EpgCatalogProfile,
+  EpgChannel,
+  M3uChannel,
+  M3uCombinedSummary,
+  M3uSource,
+} from '../types';
+
+interface M3uPageProps {
+  xmltvKeyRequired: boolean;
+  notify: (type: 'success' | 'error' | 'info', text: string) => void;
+}
+
+const PAGE_SIZE = 50;
+
+export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) => {
+  const [sources, setSources] = useState<M3uSource[]>([]);
+  const [summary, setSummary] = useState<M3uCombinedSummary | null>(null);
+  const [channels, setChannels] = useState<M3uChannel[]>([]);
+  const [groups, setGroups] = useState<string[]>([]);
+  const [catalog, setCatalog] = useState<EpgCatalogProfile[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+
+  // Filters
+  const [sourceFilter, setSourceFilter] = useState('');
+  const [groupFilter, setGroupFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'mapped' | 'unmapped' | 'disabled'>('all');
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
+
+  // Copy feedback
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Add Source Modal
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [addTab, setAddTab] = useState<'url' | 'upload' | 'paste'>('url');
+  const [newId, setNewId] = useState('');
+  const [newName, setNewName] = useState('');
+  const [newUrl, setNewUrl] = useState('');
+  const [newPaste, setNewPaste] = useState('');
+  const [newFile, setNewFile] = useState<File | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Auto-Match Panel
+  const [showAutoMatch, setShowAutoMatch] = useState(false);
+  const [selectedProfiles, setSelectedProfiles] = useState<string[]>([]);
+  const [matchByNumber, setMatchByNumber] = useState(true);
+  const [overwriteExisting, setOverwriteExisting] = useState(false);
+
+  // EPG Channel Picker Modal
+  const [mappingTarget, setMappingTarget] = useState<M3uChannel | null>(null);
+  const [pickerProfileId, setPickerProfileId] = useState('');
+  const [pickerQuery, setPickerQuery] = useState('');
+
+  // Channel Edit Modal (custom chno / name / group / logo)
+  const [editingChannel, setEditingChannel] = useState<M3uChannel | null>(null);
+  const [editChno, setEditChno] = useState('');
+  const [editName, setEditName] = useState('');
+  const [editGroup, setEditGroup] = useState('');
+  const [editLogo, setEditLogo] = useState('');
+
+  const loadAll = async () => {
+    try {
+      const [sumRes, chRes, catRes] = await Promise.all([
+        api.getM3uSummary(),
+        api.listM3uChannels({
+          source_id: sourceFilter || undefined,
+          group: groupFilter || undefined,
+          status: statusFilter,
+          q: search || undefined,
+        }),
+        api.getEpgCatalog(),
+      ]);
+      setSources(sumRes.sources);
+      setSummary(chRes.summary);
+      setChannels(chRes.channels);
+      setGroups(chRes.groups);
+      setCatalog(catRes.profiles);
+      setSelectedProfiles((prev) =>
+        prev.length > 0 ? prev : catRes.profiles.filter((p) => p.channel_count > 0).map((p) => p.profile_id)
+      );
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to load M3U data');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    setPage(1);
+    const timer = setTimeout(loadAll, 150);
+    return () => clearTimeout(timer);
+  }, [sourceFilter, groupFilter, statusFilter, search]);
+
+  const epgLookup = useMemo(() => {
+    const map = new Map<string, EpgChannel>();
+    for (const prof of catalog) {
+      for (const ch of prof.channels) {
+        map.set(`${prof.profile_id}::${ch.channel_id}`, ch);
+      }
+    }
+    return map;
+  }, [catalog]);
+
+  const handleCopy = async (key: string, text: string) => {
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      setCopiedKey(key);
+      notify('success', 'Copied URL to clipboard');
+      setTimeout(() => setCopiedKey(null), 2000);
+    } else {
+      notify('error', 'Could not copy automatically — select the URL text to copy it');
+    }
+  };
+
+  const handleAddSource = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const slug = (newId || newName)
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    if (!slug) {
+      notify('error', 'Enter a source name or ID');
+      return;
+    }
+    setBusy(true);
+    try {
+      let res;
+      if (addTab === 'url') {
+        res = await api.addM3uUrlSource({ id: slug, name: newName.trim() || slug, url: newUrl.trim() });
+      } else if (addTab === 'upload') {
+        if (!newFile) {
+          notify('error', 'Choose an .m3u or .m3u8 file');
+          setBusy(false);
+          return;
+        }
+        res = await api.uploadM3uSource(slug, newName.trim() || slug, newFile);
+      } else {
+        res = await api.addM3uPasteSource({
+          id: slug,
+          name: newName.trim() || slug,
+          content: newPaste,
+        });
+      }
+      notify(
+        'success',
+        `Loaded "${res.source.name}" (${res.sync.total} channels: ${res.sync.added} added, ${res.sync.updated} updated)`
+      );
+      setShowAddModal(false);
+      setNewId('');
+      setNewName('');
+      setNewUrl('');
+      setNewPaste('');
+      setNewFile(null);
+      await loadAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to load M3U source');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleSource = async (src: M3uSource) => {
+    setBusy(true);
+    try {
+      await api.updateM3uSource(src.id, { enabled: !src.enabled });
+      await loadAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to update source');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRefreshSource = async (src: M3uSource) => {
+    setBusy(true);
+    try {
+      const res = await api.refreshM3uSource(src.id);
+      notify(
+        'success',
+        `Refreshed "${src.name}" (${res.sync.total} channels: +${res.sync.added} / -${res.sync.removed}; existing mappings kept)`
+      );
+      await loadAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Refresh failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteSource = async (src: M3uSource) => {
+    if (!window.confirm(`Delete M3U playlist "${src.name}" and its ${src.channel_count} channels?`)) return;
+    setBusy(true);
+    try {
+      await api.deleteM3uSource(src.id);
+      if (sourceFilter === src.id) setSourceFilter('');
+      notify('info', `Deleted "${src.name}"`);
+      await loadAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Delete failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunAutoMatch = async () => {
+    if (selectedProfiles.length === 0) {
+      notify('error', 'Select at least one EPG profile with generated XMLTV data');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.autoMatchM3u({
+        source_id: sourceFilter || null,
+        profile_ids: selectedProfiles,
+        match_by_number: matchByNumber,
+        overwrite_existing: overwriteExisting,
+      });
+      notify(
+        'success',
+        `Auto-matched ${res.matched} channel(s) (${res.already_mapped} kept, ${res.unmatched} unmatched)`
+      );
+      setShowAutoMatch(false);
+      await loadAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Auto-match failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleChannel = async (ch: M3uChannel) => {
+    try {
+      const res = await api.updateM3uChannel(ch.id, { enabled: !ch.enabled });
+      setChannels((prev) => prev.map((c) => (c.id === ch.id ? res.channel : c)));
+      setSummary(res.summary);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Update failed');
+    }
+  };
+
+  const handleClearMapping = async (ch: M3uChannel) => {
+    try {
+      const res = await api.updateM3uChannel(ch.id, { epg_profile_id: null, epg_channel_id: '' });
+      setChannels((prev) => prev.map((c) => (c.id === ch.id ? res.channel : c)));
+      setSummary(res.summary);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Clear mapping failed');
+    }
+  };
+
+  const openEpgPicker = (ch: M3uChannel) => {
+    setMappingTarget(ch);
+    const defaultProf =
+      ch.epg_profile_id ||
+      catalog.find((p) => p.channel_count > 0)?.profile_id ||
+      catalog[0]?.profile_id ||
+      '';
+    setPickerProfileId(defaultProf);
+    setPickerQuery(ch.custom_name || ch.name || '');
+  };
+
+  const assignEpgChannel = async (profileId: string, epgChannelId: string) => {
+    if (!mappingTarget) return;
+    try {
+      const res = await api.updateM3uChannel(mappingTarget.id, {
+        epg_profile_id: profileId,
+        epg_channel_id: epgChannelId,
+      });
+      setChannels((prev) => prev.map((c) => (c.id === mappingTarget.id ? res.channel : c)));
+      setSummary(res.summary);
+      setMappingTarget(null);
+      notify('success', `Mapped "${res.channel.custom_name || res.channel.name}" → ${profileId}`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to save mapping');
+    }
+  };
+
+  const openChannelEditor = (ch: M3uChannel) => {
+    setEditingChannel(ch);
+    setEditChno(ch.custom_chno || ch.tvg_chno || '');
+    setEditName(ch.custom_name || ch.name || '');
+    setEditGroup(ch.custom_group || ch.group_title || '');
+    setEditLogo(ch.custom_logo || ch.tvg_logo || '');
+  };
+
+  const saveChannelEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingChannel) return;
+    try {
+      const res = await api.updateM3uChannel(editingChannel.id, {
+        custom_chno: editChno.trim() === editingChannel.tvg_chno ? '' : editChno.trim(),
+        custom_name: editName.trim() === editingChannel.name ? '' : editName.trim(),
+        custom_group: editGroup.trim() === editingChannel.group_title ? '' : editGroup.trim(),
+        custom_logo: editLogo.trim() === editingChannel.tvg_logo ? '' : editLogo.trim(),
+      });
+      setChannels((prev) => prev.map((c) => (c.id === editingChannel.id ? res.channel : c)));
+      setEditingChannel(null);
+      notify('success', 'Updated channel details');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to update channel');
+    }
+  };
+
+  const handleBulkAction = async (action: 'enable' | 'disable' | 'clear') => {
+    const ids = channels.map((c) => c.id);
+    if (ids.length === 0) return;
+    if (
+      action === 'clear' &&
+      !window.confirm(`Clear EPG mappings for all ${ids.length} visible channel(s)?`)
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.bulkUpdateM3uChannels({
+        channel_ids: ids,
+        enabled: action === 'enable' ? true : action === 'disable' ? false : undefined,
+        clear_mapping: action === 'clear',
+      });
+      notify('success', `Updated ${res.updated} channel(s)`);
+      await loadAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Bulk update failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pickerChannels = useMemo(() => {
+    const prof = catalog.find((p) => p.profile_id === pickerProfileId);
+    if (!prof) return [];
+    const q = pickerQuery.trim().toLowerCase();
+    if (!q) return prof.channels.slice(0, 120);
+    return prof.channels
+      .filter((ch) => {
+        const hay = `${ch.channel_number} ${ch.call_sign} ${ch.primary_name} ${ch.display_names.join(' ')} ${ch.station_id}`.toLowerCase();
+        return hay.includes(q);
+      })
+      .slice(0, 120);
+  }, [catalog, pickerProfileId, pickerQuery]);
+
+  const totalPages = Math.max(1, Math.ceil(channels.length / PAGE_SIZE));
+  const pagedChannels = channels.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+
+  const origin = window.location.origin;
+  const keySuffix = xmltvKeyRequired ? '?key=YOUR_XMLTV_API_KEY' : '';
+  const m3uUrl = `${origin}/playlist.m3u${keySuffix}`;
+  const epgXmlUrl = `${origin}/xmltv/combined.xml${keySuffix}`;
+  const epgGzUrl = `${origin}/xmltv/combined.xml.gz${keySuffix}`;
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-white tracking-tight">M3U Playlists & EPG Mapping</h1>
+          <p className="text-xs text-slate-400 mt-1">
+            Load one or more M3U playlists, map channels to any of your Gracenote EPG profiles, and serve a custom combined M3U + combined XMLTV.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => setShowAutoMatch((v) => !v)}
+            disabled={sources.length === 0}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 disabled:opacity-40 px-3.5 py-2 text-xs font-medium text-sky-300 transition cursor-pointer"
+          >
+            <Wand2 className="w-4 h-4" /> Auto-Match EPG
+          </button>
+          <button
+            onClick={() => setShowAddModal(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 px-4 py-2 text-sm font-semibold text-slate-950 transition shadow-lg shadow-sky-500/20 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" /> Add M3U Playlist
+          </button>
+        </div>
+      </div>
+
+      {/* Combined Output Feeds Card */}
+      <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-white">Custom Combined Output Feeds</h2>
+            <p className="text-xs text-slate-400">
+              Every enabled channel&apos;s <code className="font-mono text-slate-300">tvg-id</code> in <code className="font-mono text-slate-300">/playlist.m3u</code> automatically matches <code className="font-mono text-slate-300">/xmltv/combined.xml</code> across all linked profiles.
+            </p>
+          </div>
+          {summary && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-300">
+                <strong className="text-white">{summary.enabled_channels_count}</strong> enabled ch
+              </span>
+              <span className="px-2.5 py-1 rounded-lg bg-emerald-950/50 border border-emerald-500/30 text-emerald-300">
+                <strong>{summary.mapped_channels_count}</strong> mapped
+              </span>
+              <span className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-sky-300">
+                <strong>{summary.linked_profiles.length}</strong> EPG profile(s)
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+          {[
+            { key: 'm3u', label: 'Combined Custom M3U (.m3u)', url: m3uUrl, href: '/playlist.m3u' },
+            { key: 'epg', label: 'Combined Custom EPG (.xml)', url: epgXmlUrl, href: '/xmltv/combined.xml' },
+            { key: 'epggz', label: 'Combined EPG Gzip (.xml.gz)', url: epgGzUrl, href: '/xmltv/combined.xml.gz' },
+          ].map((feed) => (
+            <div
+              key={feed.key}
+              className="rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-3 flex items-center justify-between gap-2.5"
+            >
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-slate-400">{feed.label}</div>
+                <div className="text-xs font-mono text-sky-300 truncate mt-0.5 select-all">{feed.url}</div>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  onClick={() => handleCopy(feed.key, feed.url)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-800 hover:bg-slate-700 px-2.5 py-1.5 text-xs text-slate-200 cursor-pointer"
+                >
+                  {copiedKey === feed.key ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-400" /> Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" /> Copy
+                    </>
+                  )}
+                </button>
+                <a
+                  href={feed.href}
+                  download
+                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+                  title="Download file"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                </a>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Auto-Match Drawer */}
+      {showAutoMatch && (
+        <section className="rounded-2xl border border-sky-500/40 bg-sky-950/20 p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                <Wand2 className="w-4 h-4 text-sky-400" /> Auto-Match M3U Channels to EPG Profiles
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Matches by exact <code className="font-mono">tvg-id</code>, callsign/name similarity, and optional channel number across the profiles checked below.
+              </p>
+            </div>
+            <button onClick={() => setShowAutoMatch(false)} className="text-slate-400 hover:text-white cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            {catalog.map((p) => {
+              const checked = selectedProfiles.includes(p.profile_id);
+              return (
+                <label
+                  key={p.profile_id}
+                  className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs cursor-pointer ${
+                    checked
+                      ? 'border-sky-500/60 bg-sky-500/15 text-sky-200'
+                      : 'border-slate-800 bg-slate-950 text-slate-400'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        setSelectedProfiles([...selectedProfiles, p.profile_id]);
+                      } else {
+                        setSelectedProfiles(selectedProfiles.filter((id) => id !== p.profile_id));
+                      }
+                    }}
+                    className="rounded border-slate-600 bg-slate-900 text-sky-500"
+                  />
+                  <span className="font-medium">{p.profile_name}</span>
+                  <span className="font-mono text-[11px] text-slate-400">({p.channel_count} ch)</span>
+                </label>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <div className="flex flex-wrap gap-4 text-xs text-slate-300">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={matchByNumber}
+                  onChange={(e) => setMatchByNumber(e.target.checked)}
+                  className="rounded border-slate-600 bg-slate-900 text-sky-500"
+                />
+                Also match by channel number (great for OTA/Cable)
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={overwriteExisting}
+                  onChange={(e) => setOverwriteExisting(e.target.checked)}
+                  className="rounded border-slate-600 bg-slate-900 text-sky-500"
+                />
+                Overwrite already-mapped channels
+              </label>
+            </div>
+            <button
+              onClick={handleRunAutoMatch}
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-slate-950 cursor-pointer"
+            >
+              {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
+              Run Auto-Match{sourceFilter ? ` (${sourceFilter})` : ' (All Sources)'}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Loaded M3U Sources */}
+      {sources.length > 0 && (
+        <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+          {sources.map((src) => (
+            <div
+              key={src.id}
+              className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 ${
+                src.enabled
+                  ? 'border-slate-800 bg-slate-900/60'
+                  : 'border-slate-800/60 bg-slate-950/50 opacity-65'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-sm text-white truncate">{src.name}</span>
+                    <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                      {src.source_type}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-1">
+                    {src.enabled_count}/{src.channel_count} enabled ·{' '}
+                    <span className="text-emerald-300">{src.mapped_count} mapped</span>
+                  </div>
+                  {src.url && (
+                    <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">{src.url}</div>
+                  )}
+                </div>
+                <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={src.enabled}
+                    onChange={() => handleToggleSource(src)}
+                    className="sr-only peer"
+                  />
+                  <div className="w-9 h-5 bg-slate-700 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-sky-500" />
+                </label>
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-800/80">
+                <span>Updated {formatDateTime(src.last_refreshed_at)}</span>
+                <div className="flex items-center gap-1">
+                  {src.source_type === 'url' && (
+                    <button
+                      onClick={() => handleRefreshSource(src)}
+                      disabled={busy}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 cursor-pointer"
+                      title="Refresh M3U from URL (keeps existing EPG mappings)"
+                    >
+                      <RefreshCw className="w-3 h-3" /> Refresh
+                    </button>
+                  )}
+                  <button
+                    onClick={() => handleDeleteSource(src)}
+                    disabled={busy}
+                    className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-950/40 cursor-pointer"
+                    title="Delete playlist"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          ))}
+        </section>
+      )}
+
+      {/* Empty State or Channel Mapping Table */}
+      {loading ? (
+        <div className="flex items-center justify-center py-20 text-slate-400 gap-2">
+          <Loader2 className="w-5 h-5 animate-spin text-sky-400" /> Loading playlists…
+        </div>
+      ) : sources.length === 0 ? (
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-12 text-center space-y-3">
+          <ListVideo className="w-10 h-10 text-slate-600 mx-auto" />
+          <div className="text-base font-semibold text-white">No M3U playlists loaded yet</div>
+          <p className="text-xs text-slate-400 max-w-md mx-auto">
+            Add one or more M3U playlists by URL, file upload, or pasted text. Then match channels to any of your EPG profiles to generate a unified <code className="font-mono">/playlist.m3u</code> and <code className="font-mono">/xmltv/combined.xml</code>.
+          </p>
+          <button
+            onClick={() => setShowAddModal(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 px-4 py-2 text-sm font-semibold text-slate-950 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" /> Add Your First M3U Playlist
+          </button>
+        </div>
+      ) : (
+        <section className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-hidden">
+          {/* Filter & Bulk Bar */}
+          <div className="p-4 border-b border-slate-800 space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
+                <input
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search channels, tvg-id, numbers…"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                />
+              </div>
+              <select
+                value={sourceFilter}
+                onChange={(e) => setSourceFilter(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+              >
+                <option value="">All M3U Sources ({sources.length})</option>
+                {sources.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({s.channel_count})
+                  </option>
+                ))}
+              </select>
+              <select
+                value={groupFilter}
+                onChange={(e) => setGroupFilter(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+              >
+                <option value="">All Groups ({groups.length})</option>
+                {groups.map((g) => (
+                  <option key={g} value={g}>
+                    {g}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={statusFilter}
+                onChange={(e) =>
+                  setStatusFilter(e.target.value as 'all' | 'mapped' | 'unmapped' | 'disabled')
+                }
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+              >
+                <option value="all">All Statuses</option>
+                <option value="mapped">Mapped to EPG</option>
+                <option value="unmapped">Unmapped</option>
+                <option value="disabled">Disabled</option>
+              </select>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-slate-400">
+                Showing <strong className="text-white">{pagedChannels.length}</strong> of{' '}
+                <strong className="text-white">{channels.length}</strong> matching channel(s)
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  onClick={() => handleBulkAction('enable')}
+                  disabled={busy || channels.length === 0}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                >
+                  Enable All Visible
+                </button>
+                <button
+                  onClick={() => handleBulkAction('disable')}
+                  disabled={busy || channels.length === 0}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                >
+                  Disable All Visible
+                </button>
+                <button
+                  onClick={() => handleBulkAction('clear')}
+                  disabled={busy || channels.length === 0}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-950/60 text-rose-300 cursor-pointer"
+                >
+                  Clear Visible Mappings
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Channels Table */}
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-950/60 uppercase text-slate-400">
+                <tr>
+                  <th className="px-4 py-3 w-10">On</th>
+                  <th className="px-3 py-3 w-20">Ch #</th>
+                  <th className="px-3 py-3">M3U Channel</th>
+                  <th className="px-3 py-3">Group / Source</th>
+                  <th className="px-3 py-3">Mapped EPG Profile & Channel</th>
+                  <th className="px-4 py-3 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/80">
+                {pagedChannels.map((ch) => {
+                  const displayChno = ch.custom_chno || ch.tvg_chno || '—';
+                  const displayName = ch.custom_name || ch.name;
+                  const displayGroup = ch.custom_group || ch.group_title || '—';
+                  const mappedMeta =
+                    ch.epg_profile_id && ch.epg_channel_id
+                      ? epgLookup.get(`${ch.epg_profile_id}::${ch.epg_channel_id}`)
+                      : undefined;
+                  const logo = ch.custom_logo || ch.tvg_logo || mappedMeta?.icon || '';
+                  const isMapped = Boolean(ch.epg_profile_id && ch.epg_channel_id);
+
+                  return (
+                    <tr
+                      key={ch.id}
+                      className={`hover:bg-slate-800/30 ${!ch.enabled ? 'opacity-50' : ''}`}
+                    >
+                      <td className="px-4 py-2.5">
+                        <input
+                          type="checkbox"
+                          checked={ch.enabled}
+                          onChange={() => handleToggleChannel(ch)}
+                          className="rounded border-slate-600 bg-slate-900 text-sky-500 cursor-pointer"
+                        />
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-sky-300 font-semibold">
+                        {displayChno}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="flex items-center gap-2.5 min-w-[180px]">
+                          {logo ? (
+                            <img
+                              src={logo}
+                              alt=""
+                              className="w-7 h-7 rounded object-contain bg-slate-950 p-0.5 border border-slate-800 shrink-0"
+                              loading="lazy"
+                            />
+                          ) : (
+                            <div className="w-7 h-7 rounded bg-slate-950 border border-slate-800 shrink-0" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-medium text-white truncate max-w-[230px]">
+                              {displayName}
+                            </div>
+                            {ch.tvg_id && (
+                              <div className="text-[10px] font-mono text-slate-500 truncate max-w-[230px]">
+                                orig: {ch.tvg_id}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="text-slate-300 truncate max-w-[160px]">{displayGroup}</div>
+                        <div className="text-[10px] text-slate-500">{ch.source_name}</div>
+                      </td>
+                      <td className="px-3 py-2.5">
+                        {isMapped ? (
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => openEpgPicker(ch)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-950/40 hover:bg-emerald-950/70 px-2.5 py-1 text-left transition cursor-pointer"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-900 text-sky-300">
+                                {ch.epg_profile_id}
+                              </span>
+                              <span className="text-emerald-100 font-medium truncate max-w-[200px]">
+                                {mappedMeta
+                                  ? `${mappedMeta.channel_number ? `${mappedMeta.channel_number} ` : ''}${mappedMeta.call_sign || mappedMeta.primary_name}`
+                                  : ch.epg_channel_id}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleClearMapping(ch)}
+                              className="p-1 rounded text-slate-500 hover:text-rose-400 cursor-pointer"
+                              title="Unlink EPG"
+                            >
+                              <Unlink className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openEpgPicker(ch)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-dashed border-slate-700 hover:border-sky-500/60 bg-slate-950/60 px-2.5 py-1 text-slate-400 hover:text-sky-300 transition cursor-pointer"
+                          >
+                            <AlertCircle className="w-3.5 h-3.5 text-amber-400/80" /> Map EPG Channel…
+                          </button>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        <button
+                          type="button"
+                          onClick={() => openChannelEditor(ch)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-slate-800 hover:bg-slate-700 px-2 py-1 text-slate-200 cursor-pointer"
+                          title="Edit channel number, name, group, or logo"
+                        >
+                          <Edit3 className="w-3 h-3" /> Edit
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Pagination */}
+          {totalPages > 1 && (
+            <div className="px-4 py-3 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400">
+              <span>
+                Page {page} of {totalPages}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  disabled={page <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" /> Prev
+                </button>
+                <button
+                  disabled={page >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 cursor-pointer"
+                >
+                  Next <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Add M3U Source Modal */}
+      {showAddModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-xl rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between">
+              <h2 className="text-base font-semibold text-white">Add M3U Playlist</h2>
+              <button onClick={() => setShowAddModal(false)} className="text-slate-400 hover:text-white cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleAddSource} className="p-6 space-y-4">
+              <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950 p-1 w-full">
+                {[
+                  { id: 'url' as const, label: 'From URL', icon: Link2 },
+                  { id: 'upload' as const, label: 'Upload .m3u', icon: Upload },
+                  { id: 'paste' as const, label: 'Paste Text', icon: FileText },
+                ].map((t) => {
+                  const Icon = t.icon;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setAddTab(t.id)}
+                      className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition cursor-pointer ${
+                        addTab === t.id ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" /> {t.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Display Name</label>
+                  <input
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    required
+                    placeholder="e.g. HDHomeRun OTA or Main IPTV"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-sky-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Source ID (optional slug)</label>
+                  <input
+                    value={newId}
+                    onChange={(e) => setNewId(e.target.value)}
+                    placeholder="auto from name"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono text-white focus:border-sky-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {addTab === 'url' && (
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">M3U / M3U8 URL</label>
+                  <input
+                    value={newUrl}
+                    onChange={(e) => setNewUrl(e.target.value)}
+                    required
+                    placeholder="http://192.168.1.10/lineup.m3u"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono text-white focus:border-sky-500 focus:outline-none"
+                  />
+                </div>
+              )}
+
+              {addTab === 'upload' && (
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">M3U / M3U8 File</label>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".m3u,.m3u8,audio/x-mpegurl,text/plain"
+                    onChange={(e) => setNewFile(e.target.files?.[0] || null)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-300"
+                  />
+                </div>
+              )}
+
+              {addTab === 'paste' && (
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Paste M3U Contents</label>
+                  <textarea
+                    value={newPaste}
+                    onChange={(e) => setNewPaste(e.target.value)}
+                    required
+                    rows={8}
+                    placeholder={'#EXTM3U\n#EXTINF:-1 tvg-chno="5.1" group-title="Local",KGTV ABC\nhttp://...'}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
+                  />
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddModal(false)}
+                  className="rounded-lg border border-slate-700 bg-slate-950 hover:bg-slate-800 px-3.5 py-2 text-xs text-slate-300 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-slate-950 cursor-pointer"
+                >
+                  {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                  Load Playlist
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* EPG Channel Picker Modal */}
+      {mappingTarget && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-[82vh]">
+            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="text-base font-semibold text-white truncate">
+                  Map EPG for &ldquo;{mappingTarget.custom_name || mappingTarget.name}&rdquo;
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Choose any EPG profile and click the matching guide channel.
+                </p>
+              </div>
+              <button onClick={() => setMappingTarget(null)} className="text-slate-400 hover:text-white cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 border-b border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <select
+                value={pickerProfileId}
+                onChange={(e) => setPickerProfileId(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+              >
+                {catalog.map((p) => (
+                  <option key={p.profile_id} value={p.profile_id}>
+                    {p.profile_name} ({p.profile_id}) — {p.channel_count} ch
+                  </option>
+                ))}
+              </select>
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
+                <input
+                  value={pickerQuery}
+                  onChange={(e) => setPickerQuery(e.target.value)}
+                  autoFocus
+                  placeholder="Search EPG channel #, callsign, or name…"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 pl-8 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="overflow-y-auto divide-y divide-slate-800/70 flex-1">
+              {pickerChannels.length === 0 ? (
+                <div className="p-10 text-center text-xs text-slate-400">
+                  No matching EPG channels in profile <code className="font-mono">{pickerProfileId}</code>.
+                  (Make sure that profile has run a grab to generate its xmltv.xml.)
+                </div>
+              ) : (
+                pickerChannels.map((epg) => (
+                  <button
+                    key={epg.channel_id}
+                    type="button"
+                    onClick={() => assignEpgChannel(pickerProfileId, epg.channel_id)}
+                    className="w-full text-left px-4 py-2.5 hover:bg-sky-500/15 flex items-center justify-between gap-3 transition cursor-pointer"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      {epg.icon ? (
+                        <img
+                          src={epg.icon}
+                          alt=""
+                          className="w-8 h-8 rounded object-contain bg-slate-950 p-0.5 border border-slate-800 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-8 h-8 rounded bg-slate-950 border border-slate-800 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          {epg.channel_number && (
+                            <span className="font-mono text-xs font-semibold px-1.5 py-0.5 rounded bg-slate-800 text-sky-300">
+                              {epg.channel_number}
+                            </span>
+                          )}
+                          <span className="text-xs font-semibold text-white truncate">
+                            {epg.primary_name}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-400 truncate">
+                          {epg.display_names.join(' · ')} ({epg.programme_count} shows)
+                        </div>
+                      </div>
+                    </div>
+                    <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                      {epg.station_id}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Channel Metadata Override Modal */}
+      {editingChannel && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+              <h2 className="text-base font-semibold text-white">Edit Channel Output</h2>
+              <button onClick={() => setEditingChannel(null)} className="text-slate-400 hover:text-white cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={saveChannelEdit} className="p-5 space-y-3.5">
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Channel Number (tvg-chno)</label>
+                <input
+                  value={editChno}
+                  onChange={(e) => setEditChno(e.target.value)}
+                  placeholder="e.g. 5.1 or 101"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono text-white focus:border-sky-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Display Name</label>
+                <input
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-sky-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Group Title</label>
+                <input
+                  value={editGroup}
+                  onChange={(e) => setEditGroup(e.target.value)}
+                  placeholder="e.g. Locals, Sports, News"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-sky-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Logo URL (leave blank to use EPG icon)</label>
+                <input
+                  value={editLogo}
+                  onChange={(e) => setEditLogo(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white focus:border-sky-500 focus:outline-none"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingChannel(null)}
+                  className="rounded-lg border border-slate-700 bg-slate-950 hover:bg-slate-800 px-3.5 py-2 text-xs text-slate-300 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-lg bg-sky-500 hover:bg-sky-400 px-4 py-2 text-xs font-semibold text-slate-950 cursor-pointer"
+                >
+                  Save Overrides
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

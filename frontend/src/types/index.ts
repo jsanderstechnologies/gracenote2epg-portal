@@ -275,4 +275,60 @@ export interface BackupRestoreResponse {
   updated: string[];
   deleted: string[];
   total_restored: number;
+  m3u_sources_restored?: number;
+}
+
+export interface M3uSource {
+  id: string;
+  name: string;
+  source_type: 'url' | 'upload';
+  url: string;
+  enabled: boolean;
+  channel_count: number;
+  enabled_count: number;
+  mapped_count: number;
+  last_refreshed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface M3uChannel {
+  id: number;
+  source_id: string;
+  source_name: string;
+  source_enabled: boolean;
+  channel_key: string;
+  enabled: boolean;
+  sort_order: number;
+  name: string;
+  custom_name: string;
+  tvg_id: string;
+  tvg_name: string;
+  tvg_logo: string;
+  custom_logo: string;
+  tvg_chno: string;
+  custom_chno: string;
+  group_title: string;
+  custom_group: string;
+  stream_url: string;
+  extra_lines: string[];
+  epg_profile_id: string | null;
+  epg_channel_id: string;
+  updated_at: string;
+}
+
+export interface M3uCombinedSummary {
+  sources_count: number;
+  enabled_sources_count: number;
+  enabled_channels_count: number;
+  mapped_channels_count: number;
+  unmapped_channels_count: number;
+  linked_profiles: string[];
+}
+
+export interface EpgCatalogProfile {
+  profile_id: string;
+  profile_name: string;
+  channel_count: number;
+  channels: EpgChannel[];
 }

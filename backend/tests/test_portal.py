@@ -438,3 +438,124 @@ def test_single_profile_xml_import_export_and_snapshots(client):
     )
     assert imp.status_code == 200
     assert imp.json()["settings"]["zipcode"] == "60601"
+
+
+SAMPLE_XMLTV_SECOND = """<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="gracenote2epg">
+  <channel id="30303.gracenote2epg">
+    <display-name>206 ESPN</display-name>
+    <display-name>ESPN</display-name>
+    <display-name>206</display-name>
+    <icon src="https://tmsimg.fancybits.co/assets/s30303.png"/>
+  </channel>
+  <programme start="20261202200000 +0000" stop="20261202220000 +0000" channel="30303.gracenote2epg">
+    <title>SportsCenter Live</title>
+    <desc>Sports highlights and analysis.</desc>
+  </programme>
+</tv>
+"""
+
+SAMPLE_M3U_ONE = """#EXTM3U
+#EXTINF:-1 tvg-id="KGTV.us" tvg-chno="5.1" group-title="Locals",KGTV HD
+#EXTVLCOPT:http-user-agent=CustomPlayer/1.0
+http://192.168.1.50:5004/auto/v5.1
+#EXTINF:-1 tvg-chno="99" group-title="Skip",Hidden Channel
+http://192.168.1.50:5004/auto/v99
+"""
+
+SAMPLE_M3U_TWO = """#EXTM3U
+#EXTINF:-1 tvg-chno="206" group-title="Sports",ESPN HD
+http://iptv.example.local/live/espn.ts
+"""
+
+
+def test_m3u_multi_profile_mapping_and_combined_outputs(client):
+    # Create a second EPG profile and populate XMLTV for both profiles
+    assert client.post(
+        "/api/profiles",
+        json={"id": "directv", "name": "DirecTV", "description": "Sat"},
+    ).status_code == 201
+    profile_paths("default")["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+    profile_paths("directv")["xmltv_file"].write_text(SAMPLE_XMLTV_SECOND, encoding="utf-8")
+
+    # Load two M3U sources (paste + file upload)
+    r1 = client.post(
+        "/api/m3u/sources/paste",
+        json={"id": "ota-tuner", "name": "OTA Tuner", "content": SAMPLE_M3U_ONE},
+    )
+    assert r1.status_code == 201
+    assert r1.json()["sync"]["total"] == 2
+
+    r2 = client.post(
+        "/api/m3u/sources/upload",
+        data={"id": "sports-iptv", "name": "Sports IPTV"},
+        files={"file": ("sports.m3u", SAMPLE_M3U_TWO.encode("utf-8"), "audio/x-mpegurl")},
+    )
+    assert r2.status_code == 201
+    assert r2.json()["sync"]["total"] == 1
+
+    # Run auto-match across BOTH EPG profiles
+    match = client.post(
+        "/api/m3u/auto-match",
+        json={"profile_ids": ["default", "directv"], "match_by_number": True},
+    )
+    assert match.status_code == 200
+    assert match.json()["matched"] == 2  # KGTV -> default, ESPN -> directv
+
+    # Disable "Hidden Channel" and customize ESPN channel number
+    chs = client.get("/api/m3u/channels").json()["channels"]
+    hidden = next(c for c in chs if c["name"] == "Hidden Channel")
+    espn = next(c for c in chs if c["name"] == "ESPN HD")
+    assert client.put(f"/api/m3u/channels/{hidden['id']}", json={"enabled": False}).status_code == 200
+    assert client.put(
+        f"/api/m3u/channels/{espn['id']}",
+        json={"custom_chno": "500", "custom_name": "ESPN Sports"},
+    ).status_code == 200
+
+    # Verify custom combined M3U (/playlist.m3u)
+    m3u_resp = client.get("/playlist.m3u")
+    assert m3u_resp.status_code == 200
+    m3u_text = m3u_resp.text
+    assert 'url-tvg="http://testserver/xmltv/combined.xml"' in m3u_text
+    assert 'tvg-id="default.10101.gracenote2epg"' in m3u_text
+    assert 'tvg-id="directv.30303.gracenote2epg"' in m3u_text
+    assert 'tvg-chno="500"' in m3u_text
+    assert ",ESPN Sports" in m3u_text
+    assert "#EXTVLCOPT:http-user-agent=CustomPlayer/1.0" in m3u_text
+    assert "Hidden Channel" not in m3u_text
+    # EPG icon inherited when M3U had no tvg-logo
+    assert 'tvg-logo="https://tmsimg.fancybits.co/assets/s30303.png"' in m3u_text
+
+    # Verify custom combined XMLTV (/xmltv/combined.xml and .xml.gz)
+    epg_resp = client.get("/xmltv/combined.xml")
+    assert epg_resp.status_code == 200
+    epg_xml = epg_resp.text
+    assert 'id="default.10101.gracenote2epg"' in epg_xml
+    assert 'channel="default.10101.gracenote2epg"' in epg_xml
+    assert "Evening News" in epg_xml
+    assert 'id="directv.30303.gracenote2epg"' in epg_xml
+    assert "SportsCenter Live" in epg_xml
+    # Unmapped channel 20202 from default should NOT bloat mapped combined XMLTV
+    assert "Space Documentary" not in epg_xml
+
+    # scope=all includes unmapped channels too
+    epg_all = client.get("/xmltv/combined.xml?scope=all")
+    assert epg_all.status_code == 200
+    assert "Space Documentary" in epg_all.text
+
+    # Gzip endpoint works
+    gz_resp = client.get("/xmltv/combined.xml.gz")
+    assert gz_resp.status_code == 200
+    assert "SportsCenter Live" in gzip.decompress(gz_resp.content).decode("utf-8")
+
+    # Full portal backup includes M3U sources & restores mappings cleanly
+    backup_bytes = client.get("/api/backup/export").content
+    assert client.delete("/api/m3u/sources/sports-iptv").status_code == 200
+    rest = client.post(
+        "/api/backup/restore",
+        files={"file": ("full.json", backup_bytes, "application/json")},
+        data={"mode": "merge"},
+    )
+    assert rest.status_code == 200
+    assert rest.json()["m3u_sources_restored"] == 2
+    assert 'tvg-id="directv.30303.gracenote2epg"' in client.get("/playlist.m3u").text

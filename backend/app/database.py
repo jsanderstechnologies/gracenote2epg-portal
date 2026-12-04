@@ -89,6 +89,49 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_runs_profile_started
                     ON runs(profile_id, started_at DESC);
+
+                CREATE TABLE IF NOT EXISTS m3u_sources (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    source_type TEXT NOT NULL DEFAULT 'upload',
+                    url TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    channel_count INTEGER NOT NULL DEFAULT 0,
+                    last_refreshed_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS m3u_channels (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id TEXT NOT NULL,
+                    channel_key TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    name TEXT NOT NULL DEFAULT '',
+                    custom_name TEXT NOT NULL DEFAULT '',
+                    tvg_id TEXT NOT NULL DEFAULT '',
+                    tvg_name TEXT NOT NULL DEFAULT '',
+                    tvg_logo TEXT NOT NULL DEFAULT '',
+                    custom_logo TEXT NOT NULL DEFAULT '',
+                    tvg_chno TEXT NOT NULL DEFAULT '',
+                    custom_chno TEXT NOT NULL DEFAULT '',
+                    group_title TEXT NOT NULL DEFAULT '',
+                    custom_group TEXT NOT NULL DEFAULT '',
+                    stream_url TEXT NOT NULL,
+                    extra_lines TEXT NOT NULL DEFAULT '[]',
+                    epg_profile_id TEXT,
+                    epg_channel_id TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(source_id, channel_key),
+                    FOREIGN KEY (source_id) REFERENCES m3u_sources(id) ON DELETE CASCADE,
+                    FOREIGN KEY (epg_profile_id) REFERENCES profiles(id) ON DELETE SET NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_m3u_channels_source
+                    ON m3u_channels(source_id, sort_order ASC);
+                CREATE INDEX IF NOT EXISTS idx_m3u_channels_epg
+                    ON m3u_channels(epg_profile_id, epg_channel_id);
                 """
             )
             # Mark any orphaned 'running' rows from an abrupt container stop as failed
@@ -333,6 +376,308 @@ class Database:
         with self._conn() as conn:
             cur = conn.execute("DELETE FROM runs WHERE id = ? AND status != 'running'", (run_id,))
             return cur.rowcount > 0
+
+    # ----- M3U Sources & Channel Mappings -----
+
+    def list_m3u_sources(self) -> List[Dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.*,
+                       (SELECT COUNT(*) FROM m3u_channels c WHERE c.source_id = s.id AND c.enabled = 1) AS enabled_count,
+                       (SELECT COUNT(*) FROM m3u_channels c WHERE c.source_id = s.id AND c.enabled = 1 AND c.epg_profile_id IS NOT NULL AND c.epg_channel_id != '') AS mapped_count
+                FROM m3u_sources s
+                ORDER BY s.created_at ASC, s.id ASC
+                """
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["enabled"] = bool(d["enabled"])
+                out.append(d)
+            return out
+
+    def get_m3u_source(self, source_id: str) -> Optional[Dict[str, Any]]:
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT s.*,
+                       (SELECT COUNT(*) FROM m3u_channels c WHERE c.source_id = s.id AND c.enabled = 1) AS enabled_count,
+                       (SELECT COUNT(*) FROM m3u_channels c WHERE c.source_id = s.id AND c.enabled = 1 AND c.epg_profile_id IS NOT NULL AND c.epg_channel_id != '') AS mapped_count
+                FROM m3u_sources s
+                WHERE s.id = ?
+                """,
+                (source_id,),
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["enabled"] = bool(d["enabled"])
+            return d
+
+    def upsert_m3u_source(
+        self,
+        source_id: str,
+        name: str,
+        source_type: str,
+        url: str = "",
+        enabled: bool = True,
+    ) -> Dict[str, Any]:
+        now = utc_now_iso()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO m3u_sources (id, name, source_type, url, enabled, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    source_type = excluded.source_type,
+                    url = excluded.url,
+                    enabled = excluded.enabled,
+                    updated_at = excluded.updated_at
+                """,
+                (source_id, name, source_type, url, 1 if enabled else 0, now, now),
+            )
+        return self.get_m3u_source(source_id)  # type: ignore[return-value]
+
+    def update_m3u_source(
+        self,
+        source_id: str,
+        name: Optional[str] = None,
+        url: Optional[str] = None,
+        enabled: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
+        existing = self.get_m3u_source(source_id)
+        if not existing:
+            return None
+        new_name = existing["name"] if name is None else name
+        new_url = existing["url"] if url is None else url
+        new_enabled = existing["enabled"] if enabled is None else enabled
+        now = utc_now_iso()
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE m3u_sources SET name = ?, url = ?, enabled = ?, updated_at = ? WHERE id = ?",
+                (new_name, new_url, 1 if new_enabled else 0, now, source_id),
+            )
+        return self.get_m3u_source(source_id)
+
+    def delete_m3u_source(self, source_id: str) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM m3u_sources WHERE id = ?", (source_id,))
+            return cur.rowcount > 0
+
+    def sync_m3u_channels(self, source_id: str, parsed_channels: List[Dict[str, Any]]) -> Dict[str, int]:
+        """Sync parsed channels into a source while preserving existing EPG mappings & overrides."""
+        now = utc_now_iso()
+        added = 0
+        updated = 0
+        removed = 0
+
+        with self._conn() as conn:
+            existing_rows = conn.execute(
+                "SELECT channel_key, id FROM m3u_channels WHERE source_id = ?",
+                (source_id,),
+            ).fetchall()
+            existing_keys = {r["channel_key"] for r in existing_rows}
+            seen_keys = set()
+
+            for idx, ch in enumerate(parsed_channels):
+                key = ch["channel_key"]
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                extra_json = json.dumps(ch.get("extra_lines") or [])
+
+                if key in existing_keys:
+                    conn.execute(
+                        """
+                        UPDATE m3u_channels
+                        SET sort_order = ?,
+                            name = ?,
+                            tvg_id = ?,
+                            tvg_name = ?,
+                            tvg_logo = ?,
+                            tvg_chno = ?,
+                            group_title = ?,
+                            stream_url = ?,
+                            extra_lines = ?,
+                            updated_at = ?
+                        WHERE source_id = ? AND channel_key = ?
+                        """,
+                        (
+                            idx,
+                            ch.get("name", ""),
+                            ch.get("tvg_id", ""),
+                            ch.get("tvg_name", ""),
+                            ch.get("tvg_logo", ""),
+                            ch.get("tvg_chno", ""),
+                            ch.get("group_title", ""),
+                            ch["stream_url"],
+                            extra_json,
+                            now,
+                            source_id,
+                            key,
+                        ),
+                    )
+                    updated += 1
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO m3u_channels (
+                            source_id, channel_key, enabled, sort_order,
+                            name, custom_name, tvg_id, tvg_name, tvg_logo, custom_logo,
+                            tvg_chno, custom_chno, group_title, custom_group,
+                            stream_url, extra_lines, epg_profile_id, epg_channel_id, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            source_id,
+                            key,
+                            1 if ch.get("enabled", True) else 0,
+                            idx,
+                            ch.get("name", ""),
+                            ch.get("custom_name", ""),
+                            ch.get("tvg_id", ""),
+                            ch.get("tvg_name", ""),
+                            ch.get("tvg_logo", ""),
+                            ch.get("custom_logo", ""),
+                            ch.get("tvg_chno", ""),
+                            ch.get("custom_chno", ""),
+                            ch.get("group_title", ""),
+                            ch.get("custom_group", ""),
+                            ch["stream_url"],
+                            extra_json,
+                            ch.get("epg_profile_id"),
+                            ch.get("epg_channel_id", ""),
+                            now,
+                        ),
+                    )
+                    added += 1
+
+            stale_keys = existing_keys - seen_keys
+            for sk in stale_keys:
+                conn.execute(
+                    "DELETE FROM m3u_channels WHERE source_id = ? AND channel_key = ?",
+                    (source_id, sk),
+                )
+                removed += 1
+
+            conn.execute(
+                "UPDATE m3u_sources SET channel_count = ?, last_refreshed_at = ?, updated_at = ? WHERE id = ?",
+                (len(seen_keys), now, now, source_id),
+            )
+
+        return {"total": len(seen_keys), "added": added, "updated": updated, "removed": removed}
+
+    def list_m3u_channels(
+        self,
+        source_id: Optional[str] = None,
+        only_enabled_sources: bool = False,
+        only_enabled_channels: bool = False,
+    ) -> List[Dict[str, Any]]:
+        where = []
+        params: List[Any] = []
+        if source_id:
+            where.append("c.source_id = ?")
+            params.append(source_id)
+        if only_enabled_sources:
+            where.append("s.enabled = 1")
+        if only_enabled_channels:
+            where.append("c.enabled = 1")
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT c.*, s.name AS source_name, s.enabled AS source_enabled
+                FROM m3u_channels c
+                JOIN m3u_sources s ON s.id = c.source_id
+                {clause}
+                ORDER BY s.created_at ASC, c.sort_order ASC, c.id ASC
+                """,
+                params,
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["enabled"] = bool(d["enabled"])
+                d["source_enabled"] = bool(d["source_enabled"])
+                try:
+                    d["extra_lines"] = json.loads(d.get("extra_lines") or "[]")
+                except json.JSONDecodeError:
+                    d["extra_lines"] = []
+                out.append(d)
+            return out
+
+    def update_m3u_channel(self, channel_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        allowed = {
+            "enabled",
+            "custom_name",
+            "custom_logo",
+            "custom_chno",
+            "custom_group",
+            "epg_profile_id",
+            "epg_channel_id",
+            "sort_order",
+        }
+        fields = []
+        values: List[Any] = []
+        for k, v in updates.items():
+            if k not in allowed:
+                continue
+            if k == "enabled":
+                fields.append("enabled = ?")
+                values.append(1 if v else 0)
+            elif k == "epg_profile_id":
+                fields.append("epg_profile_id = ?")
+                values.append(v if v else None)
+            else:
+                fields.append(f"{k} = ?")
+                values.append(v)
+
+        if not fields:
+            return self.get_m3u_channel(channel_id)
+
+        fields.append("updated_at = ?")
+        values.append(utc_now_iso())
+        values.append(channel_id)
+
+        with self._conn() as conn:
+            cur = conn.execute(f"UPDATE m3u_channels SET {', '.join(fields)} WHERE id = ?", values)
+            if cur.rowcount == 0:
+                return None
+        return self.get_m3u_channel(channel_id)
+
+    def get_m3u_channel(self, channel_id: int) -> Optional[Dict[str, Any]]:
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT c.*, s.name AS source_name, s.enabled AS source_enabled
+                FROM m3u_channels c
+                JOIN m3u_sources s ON s.id = c.source_id
+                WHERE c.id = ?
+                """,
+                (channel_id,),
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["enabled"] = bool(d["enabled"])
+            d["source_enabled"] = bool(d["source_enabled"])
+            try:
+                d["extra_lines"] = json.loads(d.get("extra_lines") or "[]")
+            except json.JSONDecodeError:
+                d["extra_lines"] = []
+            return d
+
+    def bulk_update_m3u_channels(self, channel_ids: List[int], updates: Dict[str, Any]) -> int:
+        if not channel_ids:
+            return 0
+        count = 0
+        for cid in channel_ids:
+            if self.update_m3u_channel(cid, updates) is not None:
+                count += 1
+        return count
 
 
 _db: Optional[Database] = None

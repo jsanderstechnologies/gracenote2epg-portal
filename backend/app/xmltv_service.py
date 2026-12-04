@@ -99,13 +99,29 @@ def _extract_channel_meta(elem: ET.Element) -> Dict[str, Any]:
     icon_el = elem.find("icon")
     icon = icon_el.attrib.get("src", "") if icon_el is not None else ""
     station_id = cid.split(".")[0] if "." in cid else cid
+
+    # gracenote2epg writes: [optional tvh_name], "<num> <callsign>", [affiliate], "<callsign>", "<num>"
+    ch_num = ""
+    for n in reversed(names):
+        if n.replace(".", "", 1).isdigit():
+            ch_num = n
+            break
+    if not ch_num and len(names) > 1:
+        ch_num = names[1]
+
+    call_sign = ""
+    non_num = [n for n in names if n != ch_num]
+    if non_num:
+        # Prefer the standalone callsign (typically last non-numeric display-name)
+        call_sign = non_num[-1]
+
     return {
         "channel_id": cid,
         "station_id": station_id,
         "display_names": names,
         "primary_name": names[0] if names else cid,
-        "channel_number": names[1] if len(names) > 1 else "",
-        "call_sign": names[2] if len(names) > 2 else (names[0] if names else ""),
+        "channel_number": ch_num,
+        "call_sign": call_sign or (names[0] if names else cid),
         "icon": icon,
     }
 
