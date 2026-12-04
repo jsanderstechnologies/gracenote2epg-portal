@@ -81,8 +81,10 @@ export default function App() {
   useEffect(() => {
     if (!authStatus || (authStatus.auth_enabled && !authStatus.authenticated)) return;
     const timer = setInterval(() => {
-      refreshProfiles();
-    }, 10000);
+      if (document.visibilityState === 'visible') {
+        refreshProfiles();
+      }
+    }, 15000);
     return () => clearInterval(timer);
   }, [authStatus, refreshProfiles]);
 

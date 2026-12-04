@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -444,8 +445,41 @@ def generate_combined_m3u(epg_url: str = "") -> str:
     return "\n".join(lines) + "\n"
 
 
+_COMBINED_XMLTV_CACHE: Dict[str, Tuple[str, bytes]] = {}
+_COMBINED_XMLTV_LOCK = threading.Lock()
+
+
+def _combined_xmltv_fingerprint(scope: str, mapped_channels: List[Dict[str, Any]], use_all: bool) -> str:
+    """Compute a fast cache key from involved xmltv.xml mtime/sizes + M3U mapping state."""
+    db = get_db()
+    parts: List[str] = [scope, "all" if use_all else "mapped"]
+    if use_all:
+        profile_ids = [p["id"] for p in db.list_profiles()]
+    else:
+        profile_ids = sorted({c["epg_profile_id"] for c in mapped_channels if c.get("epg_profile_id")})
+        for c in mapped_channels:
+            parts.append(
+                f"{c['id']}:{c.get('epg_profile_id')}:{c.get('epg_channel_id')}:{c.get('custom_name')}:{c.get('custom_chno')}:{c.get('custom_logo')}:{c.get('updated_at')}"
+            )
+    for pid in profile_ids:
+        try:
+            xml_path = profile_paths(pid)["xmltv_file"]
+            if xml_path.exists():
+                st = xml_path.stat()
+                parts.append(f"f:{pid}:{st.st_mtime_ns}:{st.st_size}")
+            else:
+                parts.append(f"f:{pid}:missing")
+        except ValueError:
+            continue
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()
+
+
 def generate_combined_xmltv(scope: str = "mapped") -> bytes:
-    """Build combined XMLTV guide matching mapped M3U channels (or merging all profiles)."""
+    """Build combined XMLTV guide matching mapped M3U channels (or merging all profiles).
+
+    Cached in memory by constituent xmltv.xml mtimes + mapping fingerprint so
+    repeated client refreshes complete in milliseconds.
+    """
     db = get_db()
     enabled_channels = db.list_m3u_channels(only_enabled_sources=True, only_enabled_channels=True)
     mapped_channels = [
@@ -453,110 +487,140 @@ def generate_combined_xmltv(scope: str = "mapped") -> bytes:
     ]
 
     use_all = scope == "all" or len(mapped_channels) == 0
+    cache_key = "all" if use_all else "mapped"
+    fp = _combined_xmltv_fingerprint(scope, mapped_channels, use_all)
 
-    buf = io.BytesIO()
-    buf.write(b'<?xml version="1.0" encoding="UTF-8"?>\n')
-    buf.write(b'<tv generator-info-name="gracenote2epg-portal-combined">\n')
+    cached = _COMBINED_XMLTV_CACHE.get(cache_key)
+    if cached and cached[0] == fp:
+        return cached[1]
 
-    if use_all:
-        # Merge every profile that has an xmltv.xml
-        profiles = db.list_profiles()
-        channel_chunks: List[bytes] = []
-        prog_chunks: List[bytes] = []
+    with _COMBINED_XMLTV_LOCK:
+        cached = _COMBINED_XMLTV_CACHE.get(cache_key)
+        if cached and cached[0] == fp:
+            return cached[1]
 
-        for prof in profiles:
-            pid = prof["id"]
-            xml_path = profile_paths(pid)["xmltv_file"]
-            if not xml_path.exists():
-                continue
-            try:
-                for _, elem in ET.iterparse(str(xml_path), events=("end",)):
-                    if elem.tag == "channel":
-                        orig_id = elem.attrib.get("id", "")
-                        elem.attrib["id"] = combined_channel_id(pid, orig_id)
-                        channel_chunks.append(ET.tostring(elem, encoding="utf-8"))
-                        elem.clear()
-                    elif elem.tag == "programme":
-                        orig_ch = elem.attrib.get("channel", "")
-                        elem.attrib["channel"] = combined_channel_id(pid, orig_ch)
-                        prog_chunks.append(ET.tostring(elem, encoding="utf-8"))
-                        elem.clear()
-            except ET.ParseError:
-                continue
+        buf = io.BytesIO()
+        buf.write(b'<?xml version="1.0" encoding="UTF-8"?>\n')
+        buf.write(b'<tv generator-info-name="gracenote2epg-portal-combined">\n')
 
-        for chunk in channel_chunks:
-            buf.write(b"  ")
-            buf.write(chunk)
-            buf.write(b"\n")
-        for chunk in prog_chunks:
-            buf.write(b"  ")
-            buf.write(chunk)
-            buf.write(b"\n")
-    else:
-        # Collect unique (profile_id, epg_channel_id) pairs + preferred M3U display overrides
-        wanted_by_profile: Dict[str, Dict[str, Dict[str, Any]]] = {}
-        for ch in _sort_m3u_output_channels(mapped_channels):
-            pid = ch["epg_profile_id"]
-            ecid = ch["epg_channel_id"]
-            wanted_by_profile.setdefault(pid, {}).setdefault(ecid, ch)
+        if use_all:
+            # Merge every profile that has an xmltv.xml
+            profiles = db.list_profiles()
+            channel_chunks: List[bytes] = []
+            prog_chunks: List[bytes] = []
 
-        channel_chunks = []
-        prog_chunks = []
-
-        for pid, wanted_map in wanted_by_profile.items():
-            try:
-                validate_profile_id(pid)
+            for prof in profiles:
+                pid = prof["id"]
                 xml_path = profile_paths(pid)["xmltv_file"]
-            except ValueError:
-                continue
-            if not xml_path.exists():
-                continue
-
-            try:
-                for _, elem in ET.iterparse(str(xml_path), events=("end",)):
-                    if elem.tag == "channel":
-                        orig_id = elem.attrib.get("id", "")
-                        if orig_id in wanted_map:
-                            m3u_ch = wanted_map[orig_id]
-                            new_id = combined_channel_id(pid, orig_id)
-                            elem.attrib["id"] = new_id
-
-                            # Prepend custom M3U display name / channel number if overridden
-                            custom_name = (m3u_ch.get("custom_name") or "").strip()
-                            custom_chno = (m3u_ch.get("custom_chno") or "").strip()
-                            if custom_name:
-                                dn = ET.Element("display-name")
-                                dn.text = custom_name
-                                elem.insert(0, dn)
-                            if custom_chno:
-                                dn_no = ET.Element("display-name")
-                                dn_no.text = custom_chno
-                                elem.append(dn_no)
-                            custom_logo = (m3u_ch.get("custom_logo") or m3u_ch.get("tvg_logo") or "").strip()
-                            if custom_logo and elem.find("icon") is None:
-                                ic = ET.Element("icon")
-                                ic.attrib["src"] = custom_logo
-                                elem.append(ic)
-
+                if not xml_path.exists():
+                    continue
+                try:
+                    root = None
+                    for event, elem in ET.iterparse(str(xml_path), events=("start", "end")):
+                        if event == "start":
+                            if root is None:
+                                root = elem
+                            continue
+                        if elem.tag == "channel":
+                            orig_id = elem.attrib.get("id", "")
+                            elem.attrib["id"] = combined_channel_id(pid, orig_id)
                             channel_chunks.append(ET.tostring(elem, encoding="utf-8"))
-                        elem.clear()
-                    elif elem.tag == "programme":
-                        orig_ch = elem.attrib.get("channel", "")
-                        if orig_ch in wanted_map:
+                            elem.clear()
+                            if root is not None:
+                                root.clear()
+                        elif elem.tag == "programme":
+                            orig_ch = elem.attrib.get("channel", "")
                             elem.attrib["channel"] = combined_channel_id(pid, orig_ch)
                             prog_chunks.append(ET.tostring(elem, encoding="utf-8"))
-                        elem.clear()
-            except ET.ParseError:
-                continue
+                            elem.clear()
+                            if root is not None:
+                                root.clear()
+                except ET.ParseError:
+                    continue
 
-        for chunk in channel_chunks:
-            buf.write(b"  ")
-            buf.write(chunk)
-            buf.write(b"\n")
-        for chunk in prog_chunks:
-            buf.write(b"  ")
-            buf.write(chunk)
-            buf.write(b"\n")
+            for chunk in channel_chunks:
+                buf.write(b"  ")
+                buf.write(chunk)
+                buf.write(b"\n")
+            for chunk in prog_chunks:
+                buf.write(b"  ")
+                buf.write(chunk)
+                buf.write(b"\n")
+        else:
+            # Collect unique (profile_id, epg_channel_id) pairs + preferred M3U display overrides
+            wanted_by_profile: Dict[str, Dict[str, Dict[str, Any]]] = {}
+            for ch in _sort_m3u_output_channels(mapped_channels):
+                pid = ch["epg_profile_id"]
+                ecid = ch["epg_channel_id"]
+                wanted_by_profile.setdefault(pid, {}).setdefault(ecid, ch)
 
-    buf.write(b"</tv>\n")
-    return buf.getvalue()
+            channel_chunks = []
+            prog_chunks = []
+
+            for pid, wanted_map in wanted_by_profile.items():
+                try:
+                    validate_profile_id(pid)
+                    xml_path = profile_paths(pid)["xmltv_file"]
+                except ValueError:
+                    continue
+                if not xml_path.exists():
+                    continue
+
+                try:
+                    root = None
+                    for event, elem in ET.iterparse(str(xml_path), events=("start", "end")):
+                        if event == "start":
+                            if root is None:
+                                root = elem
+                            continue
+                        if elem.tag == "channel":
+                            orig_id = elem.attrib.get("id", "")
+                            if orig_id in wanted_map:
+                                m3u_ch = wanted_map[orig_id]
+                                new_id = combined_channel_id(pid, orig_id)
+                                elem.attrib["id"] = new_id
+
+                                custom_name = (m3u_ch.get("custom_name") or "").strip()
+                                custom_chno = (m3u_ch.get("custom_chno") or "").strip()
+                                if custom_name:
+                                    dn = ET.Element("display-name")
+                                    dn.text = custom_name
+                                    elem.insert(0, dn)
+                                if custom_chno:
+                                    dn_no = ET.Element("display-name")
+                                    dn_no.text = custom_chno
+                                    elem.append(dn_no)
+                                custom_logo = (m3u_ch.get("custom_logo") or m3u_ch.get("tvg_logo") or "").strip()
+                                if custom_logo and elem.find("icon") is None:
+                                    ic = ET.Element("icon")
+                                    ic.attrib["src"] = custom_logo
+                                    elem.append(ic)
+
+                                channel_chunks.append(ET.tostring(elem, encoding="utf-8"))
+                            elem.clear()
+                            if root is not None:
+                                root.clear()
+                        elif elem.tag == "programme":
+                            orig_ch = elem.attrib.get("channel", "")
+                            if orig_ch in wanted_map:
+                                elem.attrib["channel"] = combined_channel_id(pid, orig_ch)
+                                prog_chunks.append(ET.tostring(elem, encoding="utf-8"))
+                            elem.clear()
+                            if root is not None:
+                                root.clear()
+                except ET.ParseError:
+                    continue
+
+            for chunk in channel_chunks:
+                buf.write(b"  ")
+                buf.write(chunk)
+                buf.write(b"\n")
+            for chunk in prog_chunks:
+                buf.write(b"  ")
+                buf.write(chunk)
+                buf.write(b"\n")
+
+        buf.write(b"</tv>\n")
+        result = buf.getvalue()
+        _COMBINED_XMLTV_CACHE[cache_key] = (fp, result)
+        return result

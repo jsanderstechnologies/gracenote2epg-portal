@@ -85,9 +85,21 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
   const [editGroup, setEditGroup] = useState('');
   const [editLogo, setEditLogo] = useState('');
 
+  const loadCatalog = async () => {
+    try {
+      const catRes = await api.getEpgCatalog();
+      setCatalog(catRes.profiles);
+      setSelectedProfiles((prev) =>
+        prev.length > 0 ? prev : catRes.profiles.filter((p) => p.channel_count > 0).map((p) => p.profile_id)
+      );
+    } catch {
+      // handled in loadAll
+    }
+  };
+
   const loadAll = async () => {
     try {
-      const [sumRes, chRes, catRes] = await Promise.all([
+      const [sumRes, chRes] = await Promise.all([
         api.getM3uSummary(),
         api.listM3uChannels({
           source_id: sourceFilter || undefined,
@@ -95,22 +107,21 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
           status: statusFilter,
           q: search || undefined,
         }),
-        api.getEpgCatalog(),
       ]);
       setSources(sumRes.sources);
       setSummary(chRes.summary);
       setChannels(chRes.channels);
       setGroups(chRes.groups);
-      setCatalog(catRes.profiles);
-      setSelectedProfiles((prev) =>
-        prev.length > 0 ? prev : catRes.profiles.filter((p) => p.channel_count > 0).map((p) => p.profile_id)
-      );
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load M3U data');
     } finally {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    loadCatalog();
+  }, []);
 
   useEffect(() => {
     setPage(1);

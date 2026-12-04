@@ -40,9 +40,24 @@ logging.basicConfig(
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    import threading
+
     get_settings()
-    get_db()
+    db = get_db()
     ensure_default_profile()
+
+    # Pre-warm XMLTV indexes in a background thread so UI loads immediately on boot
+    def _prewarm():
+        from .xmltv_service import get_xmltv_summary
+
+        for prof in db.list_profiles():
+            try:
+                get_xmltv_summary(prof["id"])
+            except Exception:
+                pass
+
+    threading.Thread(target=_prewarm, daemon=True, name="xmltv-prewarm").start()
+
     scheduler = get_scheduler()
     scheduler.start()
     try:

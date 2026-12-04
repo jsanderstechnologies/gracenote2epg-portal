@@ -670,3 +670,48 @@ def test_xtream_codes_api_end_to_end(client):
     )
     assert client.get("/player_api.php", params={"username": "tivimate", "password": "secret99"}).json()["user_info"]["auth"] == 0
     assert client.get("/xmltv.php", params={"username": "tivimate", "password": "secret99"}).status_code == 401
+
+
+def test_xmltv_index_cache_and_invalidation(client):
+    import time
+
+    paths = profile_paths("default")
+    # Build a 2,500-programme XMLTV file
+    lines = ['<?xml version="1.0" encoding="UTF-8"?><tv>']
+    for ch in range(1, 51):
+        lines.append(
+            f'<channel id="{ch}.gracenote2epg"><display-name>{ch} CH{ch}</display-name><display-name>{ch}</display-name></channel>'
+        )
+    for ch in range(1, 51):
+        for p in range(50):
+            lines.append(
+                f'<programme start="20261204000000 +0000" stop="20261204010000 +0000" channel="{ch}.gracenote2epg">'
+                f"<title>Show {ch}-{p}</title></programme>"
+            )
+    lines.append("</tv>")
+    paths["xmltv_file"].write_text("\n".join(lines), encoding="utf-8")
+
+    # First call builds index & writes sidecar
+    s1 = client.get("/api/profiles/default/epg/summary").json()
+    assert s1["channels_count"] == 50
+    assert s1["programmes_count"] == 2500
+    assert (paths["cache_dir"] / ".xmltv_index.json").exists()
+
+    # Cached calls (summary, channels, and paginated programmes) should be blazing fast
+    t0 = time.perf_counter()
+    for _ in range(10):
+        assert client.get("/api/profiles/default/epg/summary").status_code == 200
+        assert len(client.get("/api/profiles/default/epg/channels").json()["channels"]) == 50
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0  # 20 API calls well under 1s total
+
+    # Browsing programmes with early exit returns accurate total and 25 items
+    progs = client.get("/api/profiles/default/epg/programmes", params={"limit": 25}).json()
+    assert progs["total"] == 2500
+    assert len(progs["items"]) == 25
+
+    # Updating xmltv.xml invalidates cache automatically
+    paths["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+    s2 = client.get("/api/profiles/default/epg/summary").json()
+    assert s2["channels_count"] == 2
+    assert s2["programmes_count"] == 2

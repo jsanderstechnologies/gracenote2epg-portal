@@ -53,7 +53,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   useEffect(() => {
     setLoading(true);
     load();
-    const timer = setInterval(load, 8000);
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') load();
+    }, 15000);
     return () => clearInterval(timer);
   }, [profileId]);
 

@@ -243,6 +243,12 @@ class RunManager:
             error_message=error_message,
         )
 
+        # Pre-warm the XMLTV index in a worker thread so the UI stays instant
+        if final_status == "success":
+            from .xmltv_service import get_xmltv_summary
+
+            asyncio.create_task(asyncio.to_thread(get_xmltv_summary, active.profile_id))
+
         active.done = True
         active.final_status = final_status
         active.exit_code = exit_code

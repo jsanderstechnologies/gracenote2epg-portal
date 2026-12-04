@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import gzip
 import json
+import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
@@ -23,6 +24,21 @@ GRACENOTE_HEADERS = {
     "Accept": "application/json, text/plain, */*",
     "Referer": "https://tvlistings.gracenote.com/",
 }
+
+# In-memory cache keyed by str(xmltv_file) -> (mtime_ns, size_bytes, index_dict)
+_INDEX_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+_INDEX_LOCKS_GUARD = threading.Lock()
+_INDEX_LOCKS: Dict[str, threading.Lock] = {}
+_INDEX_SCHEMA_VERSION = 1
+
+
+def _get_file_lock(key: str) -> threading.Lock:
+    with _INDEX_LOCKS_GUARD:
+        lock = _INDEX_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _INDEX_LOCKS[key] = lock
+        return lock
 
 
 def _parse_xmltv_time(raw: Optional[str]) -> Optional[str]:
@@ -41,56 +57,158 @@ def _parse_xmltv_time(raw: Optional[str]) -> Optional[str]:
     return raw
 
 
-def get_xmltv_summary(profile_id: str) -> Dict[str, Any]:
-    """Stream-parse xmltv.xml to report channel count, programme count, and time window."""
+def _empty_summary(xmltv_file: Path) -> Dict[str, Any]:
+    return {
+        "exists": False,
+        "path": str(xmltv_file),
+        "size_bytes": 0,
+        "modified_at": None,
+        "channels_count": 0,
+        "programmes_count": 0,
+        "earliest_start": None,
+        "latest_stop": None,
+    }
+
+
+def _channel_sort_key(item: Dict[str, Any]):
+    num = item.get("channel_number") or ""
+    try:
+        return (0, float(num), item.get("primary_name", ""))
+    except ValueError:
+        return (1, 0.0, item.get("primary_name", ""))
+
+
+def _load_or_build_xmltv_index(profile_id: str) -> Dict[str, Any]:
+    """Return cached {summary, channels} for a profile's xmltv.xml.
+
+    Uses a 2-tier cache (in-memory + sidecar `.xmltv_index.json` on disk) keyed
+    by `(mtime_ns, size_bytes)` so large XMLTV files (100+ MB) are parsed at
+    most once per grab, and page loads/polls complete in <5ms.
+    """
     paths = ensure_profile_dirs(profile_id)
     xmltv_file = paths["xmltv_file"]
+    cache_key = str(xmltv_file)
+
     if not xmltv_file.exists():
-        return {
-            "exists": False,
-            "path": str(xmltv_file),
-            "size_bytes": 0,
-            "modified_at": None,
-            "channels_count": 0,
-            "programmes_count": 0,
-            "earliest_start": None,
-            "latest_stop": None,
-        }
+        _INDEX_CACHE.pop(cache_key, None)
+        return {"summary": _empty_summary(xmltv_file), "channels": []}
 
     st = xmltv_file.stat()
-    channels = 0
-    programmes = 0
-    earliest: Optional[str] = None
-    latest: Optional[str] = None
+    mtime_ns = st.st_mtime_ns
+    size_bytes = st.st_size
 
-    try:
-        for _, elem in ET.iterparse(str(xmltv_file), events=("end",)):
-            tag = elem.tag
-            if tag == "channel":
-                channels += 1
-                elem.clear()
-            elif tag == "programme":
-                programmes += 1
-                start_s = elem.attrib.get("start")
-                stop_s = elem.attrib.get("stop")
-                if start_s and (earliest is None or start_s < earliest):
-                    earliest = start_s
-                if stop_s and (latest is None or stop_s > latest):
-                    latest = stop_s
-                elem.clear()
-    except ET.ParseError:
-        pass
+    # Fast path: in-memory hit without taking per-file build lock
+    cached = _INDEX_CACHE.get(cache_key)
+    if cached and cached[0] == mtime_ns and cached[1] == size_bytes:
+        return cached[2]
 
-    return {
-        "exists": True,
-        "path": str(xmltv_file),
-        "size_bytes": st.st_size,
-        "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
-        "channels_count": channels,
-        "programmes_count": programmes,
-        "earliest_start": _parse_xmltv_time(earliest),
-        "latest_stop": _parse_xmltv_time(latest),
-    }
+    # Single-flight lock so concurrent requests don't parse the same large XML twice
+    with _get_file_lock(cache_key):
+        cached = _INDEX_CACHE.get(cache_key)
+        if cached and cached[0] == mtime_ns and cached[1] == size_bytes:
+            return cached[2]
+
+        sidecar = xmltv_file.parent / ".xmltv_index.json"
+        if sidecar.exists():
+            try:
+                disk = json.loads(sidecar.read_text(encoding="utf-8"))
+                if (
+                    disk.get("schema_version") == _INDEX_SCHEMA_VERSION
+                    and disk.get("mtime_ns") == mtime_ns
+                    and disk.get("size_bytes") == size_bytes
+                    and isinstance(disk.get("summary"), dict)
+                    and isinstance(disk.get("channels"), list)
+                ):
+                    idx_data = {"summary": disk["summary"], "channels": disk["channels"]}
+                    _INDEX_CACHE[cache_key] = (mtime_ns, size_bytes, idx_data)
+                    return idx_data
+            except Exception:
+                pass
+
+        # Single streaming pass computing BOTH summary and sorted channels with root.clear()
+        channels_map: Dict[str, Dict[str, Any]] = {}
+        counts: Dict[str, int] = {}
+        programmes = 0
+        earliest: Optional[str] = None
+        latest: Optional[str] = None
+
+        try:
+            root = None
+            for event, elem in ET.iterparse(str(xmltv_file), events=("start", "end")):
+                if event == "start":
+                    if root is None:
+                        root = elem
+                    continue
+                tag = elem.tag
+                if tag == "channel":
+                    meta = _extract_channel_meta(elem)
+                    channels_map[meta["channel_id"]] = meta
+                    elem.clear()
+                    if root is not None:
+                        root.clear()
+                elif tag == "programme":
+                    programmes += 1
+                    ch = elem.attrib.get("channel", "")
+                    counts[ch] = counts.get(ch, 0) + 1
+                    start_s = elem.attrib.get("start")
+                    stop_s = elem.attrib.get("stop")
+                    if start_s and (earliest is None or start_s < earliest):
+                        earliest = start_s
+                    if stop_s and (latest is None or stop_s > latest):
+                        latest = stop_s
+                    elem.clear()
+                    if root is not None:
+                        root.clear()
+        except ET.ParseError:
+            pass
+
+        channels_list: List[Dict[str, Any]] = []
+        for cid, meta in channels_map.items():
+            meta["programme_count"] = counts.get(cid, 0)
+            channels_list.append(meta)
+        channels_list.sort(key=_channel_sort_key)
+
+        summary = {
+            "exists": True,
+            "path": str(xmltv_file),
+            "size_bytes": size_bytes,
+            "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(
+                timespec="seconds"
+            ),
+            "channels_count": len(channels_list),
+            "programmes_count": programmes,
+            "earliest_start": _parse_xmltv_time(earliest),
+            "latest_stop": _parse_xmltv_time(latest),
+        }
+
+        idx_data = {"summary": summary, "channels": channels_list}
+        _INDEX_CACHE[cache_key] = (mtime_ns, size_bytes, idx_data)
+
+        # Persist tiny JSON sidecar so container restarts stay instant too
+        try:
+            tmp_sidecar = sidecar.with_suffix(".json.tmp")
+            tmp_sidecar.write_text(
+                json.dumps(
+                    {
+                        "schema_version": _INDEX_SCHEMA_VERSION,
+                        "mtime_ns": mtime_ns,
+                        "size_bytes": size_bytes,
+                        "summary": summary,
+                        "channels": channels_list,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tmp_sidecar.replace(sidecar)
+        except OSError:
+            pass
+
+        return idx_data
+
+
+def get_xmltv_summary(profile_id: str) -> Dict[str, Any]:
+    """Return cached XMLTV summary (channel count, programme count, size, time window)."""
+    return dict(_load_or_build_xmltv_index(profile_id)["summary"])
 
 
 def _extract_channel_meta(elem: ET.Element) -> Dict[str, Any]:
@@ -127,46 +245,16 @@ def _extract_channel_meta(elem: ET.Element) -> Dict[str, Any]:
 
 
 def browse_xmltv_channels(profile_id: str, query: str = "") -> List[Dict[str, Any]]:
-    """Return channels from xmltv.xml with their programme counts."""
-    paths = ensure_profile_dirs(profile_id)
-    xmltv_file = paths["xmltv_file"]
-    if not xmltv_file.exists():
-        return []
-
-    channels: Dict[str, Dict[str, Any]] = {}
-    counts: Dict[str, int] = {}
-
-    try:
-        for _, elem in ET.iterparse(str(xmltv_file), events=("end",)):
-            if elem.tag == "channel":
-                meta = _extract_channel_meta(elem)
-                channels[meta["channel_id"]] = meta
-                elem.clear()
-            elif elem.tag == "programme":
-                ch = elem.attrib.get("channel", "")
-                counts[ch] = counts.get(ch, 0) + 1
-                elem.clear()
-    except ET.ParseError:
-        return []
-
+    """Return cached channels from xmltv.xml with their programme counts."""
+    channels = _load_or_build_xmltv_index(profile_id)["channels"]
     q = (query or "").strip().lower()
+    if not q:
+        return [dict(c) for c in channels]
     result = []
-    for cid, meta in channels.items():
-        meta["programme_count"] = counts.get(cid, 0)
-        if q:
-            haystack = " ".join([cid, meta["station_id"], *meta["display_names"]]).lower()
-            if q not in haystack:
-                continue
-        result.append(meta)
-
-    def _sort_key(item: Dict[str, Any]):
-        num = item.get("channel_number") or ""
-        try:
-            return (0, float(num), item.get("primary_name", ""))
-        except ValueError:
-            return (1, 0.0, item.get("primary_name", ""))
-
-    result.sort(key=_sort_key)
+    for meta in channels:
+        haystack = " ".join([meta["channel_id"], meta["station_id"], *meta["display_names"]]).lower()
+        if q in haystack:
+            result.append(dict(meta))
     return result
 
 
@@ -177,7 +265,7 @@ def browse_xmltv_programmes(
     limit: int = 100,
     offset: int = 0,
 ) -> Dict[str, Any]:
-    """Browse or search programmes inside xmltv.xml."""
+    """Browse or search programmes inside xmltv.xml with low-memory streaming & early stop."""
     paths = ensure_profile_dirs(profile_id)
     xmltv_file = paths["xmltv_file"]
     if not xmltv_file.exists():
@@ -186,21 +274,41 @@ def browse_xmltv_programmes(
     limit = max(1, min(limit, 500))
     offset = max(0, offset)
     q = (query or "").strip().lower()
-    ch_names: Dict[str, str] = {}
+
+    # Reuse cached channel index for channel names & known totals (allows early exit!)
+    idx = _load_or_build_xmltv_index(profile_id)
+    ch_names: Dict[str, str] = {c["channel_id"]: c["primary_name"] for c in idx["channels"]}
+    known_total: Optional[int] = None
+    if not q:
+        if channel_id:
+            found_ch = next((c for c in idx["channels"] if c["channel_id"] == channel_id), None)
+            known_total = found_ch["programme_count"] if found_ch else 0
+            if known_total == 0:
+                return {"total": 0, "items": []}
+        else:
+            known_total = idx["summary"]["programmes_count"]
+
     matched: List[Dict[str, Any]] = []
     total = 0
 
     try:
-        for _, elem in ET.iterparse(str(xmltv_file), events=("end",)):
-            if elem.tag == "channel":
-                cid = elem.attrib.get("id", "")
-                dn = elem.find("display-name")
-                ch_names[cid] = (dn.text or cid).strip() if dn is not None else cid
+        root = None
+        for event, elem in ET.iterparse(str(xmltv_file), events=("start", "end")):
+            if event == "start":
+                if root is None:
+                    root = elem
+                continue
+            tag = elem.tag
+            if tag == "channel":
                 elem.clear()
-            elif elem.tag == "programme":
+                if root is not None:
+                    root.clear()
+            elif tag == "programme":
                 cid = elem.attrib.get("channel", "")
                 if channel_id and cid != channel_id:
                     elem.clear()
+                    if root is not None:
+                        root.clear()
                     continue
 
                 title_el = elem.find("title")
@@ -215,6 +323,8 @@ def browse_xmltv_programmes(
                     haystack = f"{title} {subtitle} {desc} {' '.join(categories)} {ch_names.get(cid, cid)}".lower()
                     if q not in haystack:
                         elem.clear()
+                        if root is not None:
+                            root.clear()
                         continue
 
                 total += 1
@@ -240,10 +350,16 @@ def browse_xmltv_programmes(
                         }
                     )
                 elem.clear()
+                if root is not None:
+                    root.clear()
+
+                # Early exit when browsing without free-text search once page is filled!
+                if known_total is not None and total >= offset + limit:
+                    break
     except ET.ParseError:
         pass
 
-    return {"total": total, "items": matched}
+    return {"total": known_total if known_total is not None else total, "items": matched}
 
 
 def _stations_from_guide_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:

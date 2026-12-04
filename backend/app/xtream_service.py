@@ -194,7 +194,12 @@ def get_stream_epg_listings(
     seq = 1
 
     try:
-        for _, elem in ET.iterparse(str(xml_path), events=("end",)):
+        root = None
+        for event, elem in ET.iterparse(str(xml_path), events=("start", "end")):
+            if event == "start":
+                if root is None:
+                    root = elem
+                continue
             if elem.tag == "programme":
                 if elem.attrib.get("channel") == target_cid:
                     start_dt = _parse_xmltv_dt(elem.attrib.get("start"))
@@ -226,8 +231,16 @@ def get_stream_epg_listings(
                             seq += 1
                             if limit is not None and len(listings) >= limit:
                                 elem.clear()
+                                if root is not None:
+                                    root.clear()
                                 break
                 elem.clear()
+                if root is not None:
+                    root.clear()
+            elif elem.tag == "channel":
+                elem.clear()
+                if root is not None:
+                    root.clear()
     except ET.ParseError:
         pass
 
