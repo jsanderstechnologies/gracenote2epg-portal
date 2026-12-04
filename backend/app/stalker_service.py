@@ -33,7 +33,7 @@ MAG_VER = (
 ALLOWED_STB_TYPES = ("MAG250", "MAG254", "MAG256", "MAG322", "MAG324", "MAG424", "MAG520")
 TOKEN_TTL_SECONDS = 600.0
 
-_TOKEN_CACHE: Dict[str, Tuple[str, str, float]] = {}
+_TOKEN_CACHE: Dict[str, Dict[str, Any]] = {}
 _TOKEN_LOCK = threading.RLock()
 
 
@@ -225,17 +225,42 @@ class StalkerClient:
         self.endpoint: str = self.config.get("api_endpoint") or ""
         self.token: str = ""
         self.random: str = ""
+        self.encode_mac_cookie: bool = True
+        self.pass_token_in_query: bool = False
         self.profile_info: Dict[str, Any] = {}
         self.session = requests.Session()
 
+    def _portal_referer(self) -> str:
+        parsed = urlparse(self.config["portal_url"])
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        path = parsed.path or ""
+        if path.lower().endswith(".php"):
+            base_path = re.sub(r"/(?:server/load\.php|portal\.php)$", "", path, flags=re.IGNORECASE)
+            return f"{origin}{base_path}/c/"
+        if not path or path == "/":
+            return f"{origin}/c/"
+        if path.rstrip("/").lower().endswith("/c"):
+            return f"{origin}{path.rstrip('/')}/"
+        return self.config["portal_url"]
+
     def build_headers(self, include_auth: bool = True) -> Dict[str, str]:
-        mac_encoded = quote(self.config["mac"], safe="")
-        tz_encoded = quote(self.config["timezone"], safe="")
+        mac_val = quote(self.config["mac"], safe="") if self.encode_mac_cookie else self.config["mac"]
+        tz_val = quote(self.config["timezone"], safe="") if self.encode_mac_cookie else self.config["timezone"]
+
+        # Preserve server-issued session cookies (e.g. PHPSESSID) alongside MAG cookies!
+        cookie_pairs: Dict[str, str] = {}
+        for c in self.session.cookies:
+            cookie_pairs[c.name] = c.value
+        cookie_pairs["mac"] = mac_val
+        cookie_pairs["stb_lang"] = "en"
+        cookie_pairs["timezone"] = tz_val
+        cookie_header = "; ".join(f"{k}={v}" for k, v in cookie_pairs.items())
+
         headers = {
             "User-Agent": MAG_USER_AGENT,
             "X-User-Agent": f"Model: {self.config['stb_type']}; Link: WiFi",
-            "Cookie": f"mac={mac_encoded}; stb_lang=en; timezone={tz_encoded}",
-            "Referer": self.config["portal_url"],
+            "Cookie": cookie_header,
+            "Referer": self._portal_referer(),
             "Accept": "*/*",
             "Accept-Language": "en-US,en;q=0.9",
             "Connection": "keep-alive",
@@ -244,33 +269,102 @@ class StalkerClient:
             headers["Authorization"] = f"Bearer {self.token}"
         return headers
 
+    def _parse_json_body(self, text: str, action: str, endpoint: str, status_code: int) -> Dict[str, Any]:
+        cleaned = (text or "").lstrip("\ufeff").strip()
+        if not cleaned:
+            raise StalkerError(
+                f"Portal returned an empty response during '{action}' at {endpoint} (HTTP {status_code})."
+            )
+        if cleaned.lower().startswith("authorization failed"):
+            raise StalkerError(
+                f"Portal returned 'Authorization failed' during '{action}' — verify your MAC address or account status."
+            )
+        try:
+            data = json.loads(cleaned)
+        except ValueError as exc:
+            # Handle occasional JSONP / comment wrappers around JSON
+            m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+            if m:
+                try:
+                    data = json.loads(m.group(0))
+                except ValueError:
+                    snippet = cleaned[:160].replace("\n", " ")
+                    raise StalkerError(
+                        f"Portal did not return JSON during '{action}' (HTTP {status_code}: {snippet})"
+                    ) from exc
+            else:
+                snippet = cleaned[:160].replace("\n", " ")
+                raise StalkerError(
+                    f"Portal did not return JSON during '{action}' (HTTP {status_code}: {snippet})"
+                ) from exc
+        if not isinstance(data, dict):
+            raise StalkerError(f"Unexpected non-object JSON response during '{action}'.")
+        return data
+
     def _request_json(
         self,
         endpoint: str,
         params: Dict[str, Any],
         include_auth: bool = True,
+        method: str = "GET",
     ) -> Dict[str, Any]:
+        action = str(params.get("action") or "request")
         req_params = dict(params)
         req_params.setdefault("JsHttpRequest", "1-xml")
-        resp = self.session.get(
-            endpoint,
-            params=req_params,
-            headers=self.build_headers(include_auth=include_auth),
-            timeout=self.timeout,
-            allow_redirects=True,
-        )
+        if include_auth and self.token and self.pass_token_in_query:
+            req_params.setdefault("token", self.token)
+
+        def _do_req(p: Dict[str, Any]):
+            hdrs = self.build_headers(include_auth=include_auth)
+            if method.upper() == "POST":
+                return self.session.post(
+                    endpoint,
+                    data=p,
+                    headers=hdrs,
+                    timeout=self.timeout,
+                    allow_redirects=True,
+                )
+            return self.session.get(
+                endpoint,
+                params=p,
+                headers=hdrs,
+                timeout=self.timeout,
+                allow_redirects=True,
+            )
+
+        resp = _do_req(req_params)
         resp.raise_for_status()
-        text = resp.text.strip()
-        if not text:
-            raise StalkerError("Portal returned an empty response.")
+        text = (resp.text or "").strip()
+
+        # Many Apache/FastCGI Stalker portals strip the Authorization header and require token in query params
+        if (
+            include_auth
+            and self.token
+            and not self.pass_token_in_query
+            and (not text or text.lower().startswith("authorization failed"))
+        ):
+            retry_params = dict(req_params)
+            retry_params["token"] = self.token
+            resp2 = _do_req(retry_params)
+            resp2.raise_for_status()
+            text2 = (resp2.text or "").strip()
+            if text2 and not text2.lower().startswith("authorization failed"):
+                self.pass_token_in_query = True
+                return self._parse_json_body(text2, action, endpoint, resp2.status_code)
+
+        return self._parse_json_body(text, action, endpoint, resp.status_code)
+
+    def _warmup_portal_session(self) -> None:
+        """Fetch portal landing page once so PHP/WAF session cookies (PHPSESSID) are established."""
         try:
-            data = resp.json()
-        except ValueError as exc:
-            snippet = text[:160].replace("\n", " ")
-            raise StalkerError(f"Portal did not return JSON (got: {snippet})") from exc
-        if not isinstance(data, dict):
-            raise StalkerError("Unexpected non-object JSON response from portal.")
-        return data
+            self.session.get(
+                self._portal_referer(),
+                headers=self.build_headers(include_auth=False),
+                timeout=min(self.timeout, 10),
+                allow_redirects=True,
+            )
+        except Exception:
+            pass
 
     def handshake(self) -> Tuple[str, str]:
         """Discover working endpoint and obtain bearer token via stb/handshake."""
@@ -278,48 +372,36 @@ class StalkerClient:
         endpoints = candidate_portal_endpoints(
             self.config["portal_url"], preferred_endpoint=self.endpoint
         )
-        for ep in endpoints:
-            try:
-                data = self._request_json(
-                    ep,
-                    {"type": "stb", "action": "handshake", "token": ""},
-                    include_auth=False,
-                )
-                js = data.get("js")
-                if isinstance(js, dict) and js.get("token"):
-                    self.endpoint = ep
-                    self.token = str(js["token"]).strip()
-                    self.random = str(js.get("random") or "").strip()
-                    return self.endpoint, self.token
-                errors.append(f"{ep}: missing js.token")
-            except Exception as exc:
-                errors.append(f"{ep}: {exc}")
+
+        # Pass 1: standard URL-encoded MAC cookie; Pass 2: warm up /c/ + raw MAC cookie
+        for attempt_idx, enc_mac in enumerate((True, False)):
+            self.encode_mac_cookie = enc_mac
+            if attempt_idx == 1:
+                self._warmup_portal_session()
+            for ep in endpoints:
+                try:
+                    data = self._request_json(
+                        ep,
+                        {"type": "stb", "action": "handshake", "token": "", "prehash": "0"},
+                        include_auth=False,
+                    )
+                    js = data.get("js")
+                    if isinstance(js, dict) and js.get("token"):
+                        self.endpoint = ep
+                        self.token = str(js["token"]).strip()
+                        self.random = str(js.get("random") or "").strip()
+                        return self.endpoint, self.token
+                    errors.append(f"{ep}: missing js.token")
+                except Exception as exc:
+                    errors.append(f"{ep}: {exc}")
         raise StalkerError(
             "Stalker handshake failed across candidate endpoints. "
             + " | ".join(errors[:3])
         )
 
     def authenticate(self) -> Dict[str, Any]:
-        """Perform handshake + optional username/password do_auth + get_profile."""
+        """Perform handshake + get_profile + optional username/password do_auth."""
         self.handshake()
-
-        username = self.config.get("username") or ""
-        password = self.config.get("password") or ""
-        if username or password:
-            auth_data = self._request_json(
-                self.endpoint,
-                {
-                    "type": "stb",
-                    "action": "do_auth",
-                    "login": username,
-                    "password": password,
-                    "device_id": self.ids["device_id"],
-                    "device_id2": self.ids["device_id2"],
-                },
-            )
-            auth_js = auth_data.get("js")
-            if auth_js is False or (isinstance(auth_js, dict) and auth_js.get("status") is False):
-                raise StalkerError("Portal rejected the provided username/password.")
 
         metrics = json.dumps(
             {
@@ -332,42 +414,73 @@ class StalkerClient:
             },
             separators=(",", ":"),
         )
-        try:
-            prof_data = self._request_json(
-                self.endpoint,
-                {
-                    "type": "stb",
-                    "action": "get_profile",
-                    "hd": "1",
-                    "ver": MAG_VER,
-                    "num_banks": "2",
-                    "sn": self.ids["sn"],
-                    "stb_type": self.config["stb_type"],
-                    "image_version": "218",
-                    "video_out": "hdmi",
-                    "device_id": self.ids["device_id"],
-                    "device_id2": self.ids["device_id2"],
-                    "signature": self.ids["signature"],
-                    "auth_second_step": "1",
-                    "hw_version": "1.7-BD-00",
-                    "not_valid_token": "0",
-                    "metrics": metrics,
-                    "hw_version_2": hashlib.sha1(self.config["mac"].encode("utf-8")).hexdigest(),
-                    "timestamp": str(int(time.time())),
-                    "api_signature": "263",
-                    "prehash": "",
-                },
-            )
-            js = prof_data.get("js")
-            if isinstance(js, dict):
-                self.profile_info = js
-                if js.get("msg") and not js.get("id") and not js.get("mac"):
-                    raise StalkerError(f"Portal profile error: {js['msg']}")
-        except StalkerError:
-            raise
-        except Exception:
-            # Some minimal portals skip get_profile and still serve get_all_channels
-            self.profile_info = {}
+
+        # Call get_profile first (standard MAG flow); tolerate empty responses on minimal portals
+        for step_flag in ("0", "1"):
+            try:
+                prof_data = self._request_json(
+                    self.endpoint,
+                    {
+                        "type": "stb",
+                        "action": "get_profile",
+                        "hd": "1",
+                        "ver": MAG_VER,
+                        "num_banks": "2",
+                        "sn": self.ids["sn"],
+                        "stb_type": self.config["stb_type"],
+                        "image_version": "218",
+                        "video_out": "hdmi",
+                        "device_id": self.ids["device_id"],
+                        "device_id2": self.ids["device_id2"],
+                        "signature": self.ids["signature"],
+                        "auth_second_step": step_flag,
+                        "hw_version": "1.7-BD-00",
+                        "not_valid_token": "0",
+                        "metrics": metrics,
+                        "hw_version_2": hashlib.sha1(self.config["mac"].encode("utf-8")).hexdigest(),
+                        "timestamp": str(int(time.time())),
+                        "api_signature": "263",
+                        "prehash": "",
+                    },
+                )
+                js = prof_data.get("js")
+                if isinstance(js, dict):
+                    self.profile_info = js
+                    if js.get("msg") and not js.get("id") and not js.get("mac"):
+                        raise StalkerError(f"Portal profile error: {js['msg']}")
+                    if js.get("id") or js.get("mac") or js.get("status") is not None:
+                        break
+            except StalkerError as exc:
+                if "Portal profile error:" in str(exc):
+                    raise
+                # Empty / unsupported get_profile on minimal or Xtream-UI Stalker portals: keep going
+                continue
+            except Exception:
+                continue
+
+        # Optional username/password login (do_auth) — try GET, then POST; tolerate empty on MAC-only portals
+        username = self.config.get("username") or ""
+        password = self.config.get("password") or ""
+        if username or password:
+            auth_params = {
+                "type": "stb",
+                "action": "do_auth",
+                "login": username,
+                "password": password,
+                "device_id": self.ids["device_id"],
+                "device_id2": self.ids["device_id2"],
+            }
+            auth_data: Optional[Dict[str, Any]] = None
+            for method in ("GET", "POST"):
+                try:
+                    auth_data = self._request_json(self.endpoint, auth_params, method=method)
+                    break
+                except Exception:
+                    continue
+            if auth_data is not None:
+                auth_js = auth_data.get("js")
+                if auth_js is False or (isinstance(auth_js, dict) and auth_js.get("status") is False):
+                    raise StalkerError("Portal rejected the provided username/password.")
 
         return self.profile_info
 
@@ -393,19 +506,22 @@ class StalkerClient:
         channels: List[Dict[str, Any]] = []
         page = 1
         while page <= max_pages:
-            data = self._request_json(
-                self.endpoint,
-                {
-                    "type": "itv",
-                    "action": "get_ordered_list",
-                    "genre": "*",
-                    "force_ch_link_check": "",
-                    "fav": "0",
-                    "sortby": "number",
-                    "hd": "0",
-                    "p": str(page),
-                },
-            )
+            try:
+                data = self._request_json(
+                    self.endpoint,
+                    {
+                        "type": "itv",
+                        "action": "get_ordered_list",
+                        "genre": "*",
+                        "force_ch_link_check": "",
+                        "fav": "0",
+                        "sortby": "number",
+                        "hd": "0",
+                        "p": str(page),
+                    },
+                )
+            except Exception:
+                break
             js = data.get("js")
             if not isinstance(js, dict):
                 break
@@ -425,6 +541,7 @@ class StalkerClient:
         genres = self.get_genres()
 
         raw_channels: List[Dict[str, Any]] = []
+        last_ch_error = ""
         try:
             data = self._request_json(
                 self.endpoint,
@@ -439,16 +556,18 @@ class StalkerClient:
                 raw_channels = [r for r in js["data"] if isinstance(r, dict)]
             elif isinstance(js, list):
                 raw_channels = [r for r in js if isinstance(r, dict)]
-        except Exception:
+        except Exception as exc:
+            last_ch_error = str(exc)
             raw_channels = []
 
         if not raw_channels:
             raw_channels = self._fetch_channels_paginated()
 
         if not raw_channels:
+            detail = f" ({last_ch_error})" if last_ch_error else ""
             raise StalkerError(
-                "Connected to Stalker portal, but no live TV channels were returned. "
-                "Verify that this MAC/account has an active IPTV subscription."
+                "Connected to Stalker portal, but no live TV channels were returned"
+                f"{detail}. Verify that this MAC address / account is active on the portal."
             )
 
         parsed: List[Dict[str, Any]] = []
@@ -588,35 +707,45 @@ def resolve_stalker_stream_url(channel: Dict[str, Any]) -> Tuple[str, Dict[str, 
     # first when possible, or fall back cleanly to stripped cmd.
     direct_fallback = strip_cmd_prefix(cmd)
 
-    # Check cached token
+    # Check cached session (endpoint, token, PHP cookies, auth quirks)
     now = time.monotonic()
-    cached_ep = ""
-    cached_tok = ""
+    cached_session: Optional[Dict[str, Any]] = None
     with _TOKEN_LOCK:
         entry = _TOKEN_CACHE.get(source_id)
-        if entry and (now - entry[2]) < TOKEN_TTL_SECONDS:
-            cached_ep, cached_tok = entry[0], entry[1]
+        if entry and (now - entry["ts"]) < TOKEN_TTL_SECONDS:
+            cached_session = dict(entry)
 
     for attempt in range(2):
         try:
-            if attempt == 0 and cached_ep and cached_tok:
-                client.endpoint = cached_ep
-                client.token = cached_tok
+            if attempt == 0 and cached_session:
+                client.endpoint = cached_session["endpoint"]
+                client.token = cached_session["token"]
+                client.encode_mac_cookie = cached_session["encode_mac_cookie"]
+                client.pass_token_in_query = cached_session["pass_token_in_query"]
+                for ck, cv in (cached_session.get("cookies") or {}).items():
+                    client.session.cookies.set(ck, cv)
             else:
                 client.authenticate()
                 with _TOKEN_LOCK:
-                    _TOKEN_CACHE[source_id] = (client.endpoint, client.token, time.monotonic())
+                    _TOKEN_CACHE[source_id] = {
+                        "endpoint": client.endpoint,
+                        "token": client.token,
+                        "encode_mac_cookie": client.encode_mac_cookie,
+                        "pass_token_in_query": client.pass_token_in_query,
+                        "cookies": {c.name: c.value for c in client.session.cookies},
+                        "ts": time.monotonic(),
+                    }
 
             resolved = client.create_link(cmd)
             if resolved and resolved.startswith(("http://", "https://")):
                 return resolved, mag_headers, stream_mode
             # If cached token yielded empty link, retry once with fresh handshake
-            if attempt == 0 and cached_tok:
+            if attempt == 0 and cached_session:
                 invalidate_stalker_token(source_id)
                 continue
             break
         except Exception:
-            if attempt == 0 and cached_tok:
+            if attempt == 0 and cached_session:
                 invalidate_stalker_token(source_id)
                 continue
             if not use_tmp and direct_fallback.startswith(("http://", "https://")):

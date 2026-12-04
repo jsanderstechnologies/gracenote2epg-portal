@@ -1068,3 +1068,149 @@ def test_stalker_portal_emulator_end_to_end(client, monkeypatch):
     assert restored_stalker["source_config"]["password"] == "stbpass"
 
 
+def test_stalker_empty_profile_phpsessid_and_query_token_fallback(client, monkeypatch):
+    """Verify Stalker client preserves PHPSESSID, tolerates empty get_profile/do_auth, and retries with ?token=."""
+    profile_paths("default")["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+
+    class FakeResp:
+        def __init__(self, text: str, status_code: int = 200):
+            self.text = text
+            self.status_code = status_code
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    def fake_get(self, url, params=None, headers=None, timeout=None, allow_redirects=True):
+        params = params or {}
+        headers = headers or {}
+        action = params.get("action")
+        cookie = headers.get("Cookie", "")
+
+        if action == "handshake":
+            # Portal sets PHPSESSID in session cookies during handshake
+            self.cookies.set("PHPSESSID", "sess_abc_999")
+            return FakeResp(json.dumps({"js": {"token": "QTOK_555"}}))
+
+        # Portal strictly requires PHPSESSID to be preserved in Cookie
+        if "PHPSESSID=sess_abc_999" not in cookie:
+            return FakeResp("")
+
+        # Portal returns empty body on get_profile & do_auth (common on XUI/Xtream-UI Stalker portals)
+        if action in ("get_profile", "do_auth"):
+            return FakeResp("")
+
+        # Simulate Apache stripping Authorization header: require token in query params!
+        if params.get("token") != "QTOK_555":
+            return FakeResp("")
+
+        if action == "get_genres":
+            return FakeResp(json.dumps({"js": [{"id": "1", "title": "Locals"}]}))
+        if action == "get_all_channels":
+            return FakeResp(
+                json.dumps(
+                    {
+                        "js": {
+                            "data": [
+                                {
+                                    "id": "10",
+                                    "name": "KGTV HD",
+                                    "number": "5.1",
+                                    "tv_genre_id": "1",
+                                    "cmd": "ffrt http://cdn.local/10",
+                                }
+                            ]
+                        }
+                    }
+                )
+            )
+        if action == "create_link":
+            return FakeResp(json.dumps({"js": {"cmd": "http://cdn.local/live/10.ts?tk=live10"}}))
+        return FakeResp("")
+
+    monkeypatch.setattr("requests.Session.get", fake_get)
+    monkeypatch.setattr("requests.Session.post", fake_get)
+
+    res = client.post(
+        "/api/m3u/sources/stalker",
+        json={
+            "id": "strict-stalker",
+            "name": "Strict Stalker",
+            "portal_url": "http://strict.stalker.local/c/",
+            "mac": "00:1A:79:99:88:77",
+            "username": "u",
+            "password": "p",
+        },
+    )
+    assert res.status_code == 201
+    assert res.json()["sync"]["total"] == 1
+    assert res.json()["auto_match"]["matched"] == 1
+
+    ch_id = client.get("/api/m3u/channels?source_id=strict-stalker").json()["channels"][0]["id"]
+    play = client.get(f"/stalker/play/{ch_id}.ts", follow_redirects=False)
+    assert play.status_code == 302
+    assert play.headers["location"] == "http://cdn.local/live/10.ts?tk=live10"
+
+
+def test_m3u_and_stalker_group_enable_disable_and_refresh_persistence(client, monkeypatch):
+    """Verify group enable/disable API filters outputs and stays disabled across playlist refreshes."""
+    assert client.post("/api/profiles", json={"id": "directv", "name": "DirecTV"}).status_code == 201
+    profile_paths("default")["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+    profile_paths("directv")["xmltv_file"].write_text(SAMPLE_XMLTV_SECOND, encoding="utf-8")
+
+    playlist_v1 = """#EXTM3U
+#EXTINF:-1 tvg-chno="5.1" group-title="Locals",KGTV HD
+http://iptv.local/kgtv.ts
+#EXTINF:-1 tvg-chno="206" group-title="Sports",ESPN HD
+http://iptv.local/espn.ts
+"""
+    playlist_v2 = playlist_v1 + '#EXTINF:-1 tvg-chno="207" group-title="Sports",ESPN2 HD\nhttp://iptv.local/espn2.ts\n'
+
+    current_m3u = {"body": playlist_v1}
+    monkeypatch.setattr("app.m3u_service.fetch_m3u_from_url", lambda _url: current_m3u["body"])
+
+    r = client.post(
+        "/api/m3u/sources/url",
+        json={"id": "iptv-main", "name": "IPTV Main", "url": "http://iptv.local/list.m3u"},
+    )
+    assert r.status_code == 201
+    assert r.json()["auto_match"]["matched"] == 2
+
+    # Both Locals and Sports are initially enabled and present in /playlist.m3u
+    grps = client.get("/api/m3u/groups", params={"source_id": "iptv-main"}).json()["groups"]
+    assert {g["group"]: g["enabled"] for g in grps} == {"Locals": True, "Sports": True}
+    assert ",ESPN" in client.get("/playlist.m3u").text
+
+    # Disable the "Sports" group
+    tog = client.post(
+        "/api/m3u/groups/toggle",
+        json={"groups": ["Sports"], "enabled": False, "source_id": "iptv-main"},
+    )
+    assert tog.status_code == 200
+    assert tog.json()["updated"] == 1
+    assert tog.json()["summary"]["output_channels_count"] == 1
+    assert ",ESPN" not in client.get("/playlist.m3u").text
+    assert ",KGTV" in client.get("/playlist.m3u").text
+
+    # Refresh source with a NEW channel inside the disabled "Sports" group -> stays disabled!
+    current_m3u["body"] = playlist_v2
+    ref = client.post("/api/m3u/sources/iptv-main/refresh")
+    assert ref.status_code == 200
+    assert ref.json()["sync"]["added"] == 1
+    grps_after = client.get("/api/m3u/groups", params={"source_id": "iptv-main"}).json()["groups"]
+    sports_grp = next(g for g in grps_after if g["group"] == "Sports")
+    assert sports_grp["total_count"] == 2
+    assert sports_grp["enabled_count"] == 0
+    assert sports_grp["enabled"] is False
+
+    # Re-enable "Sports" -> channels return to output
+    tog_on = client.post(
+        "/api/m3u/groups/toggle",
+        json={"groups": ["Sports"], "enabled": True, "source_id": "iptv-main"},
+    )
+    assert tog_on.status_code == 200
+    assert tog_on.json()["updated"] == 2
+    assert ",ESPN" in client.get("/playlist.m3u").text
+
+
+

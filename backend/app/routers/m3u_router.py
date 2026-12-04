@@ -95,6 +95,12 @@ class M3uBulkUpdateRequest(BaseModel):
     epg_profile_id: Optional[str] = None
 
 
+class M3uGroupsToggleRequest(BaseModel):
+    groups: List[str]
+    enabled: bool
+    source_id: Optional[str] = None
+
+
 class AutoMatchRequest(BaseModel):
     source_id: Optional[str] = None
     profile_ids: Optional[List[str]] = None
@@ -229,9 +235,13 @@ def update_source(source_id: str, payload: M3uSourceUpdateRequest):
     new_cfg = payload.source_config
     if new_cfg is not None and existing["source_type"] == "stalker":
         try:
-            merged = dict(existing.get("source_config") or {})
+            existing_cfg = dict(existing.get("source_config") or {})
+            preserved_disabled = existing_cfg.get("disabled_groups")
+            merged = dict(existing_cfg)
             merged.update(new_cfg)
             new_cfg = normalize_stalker_config(merged)
+            if isinstance(preserved_disabled, list) and preserved_disabled:
+                new_cfg["disabled_groups"] = preserved_disabled
             new_url = new_cfg["portal_url"]
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -353,6 +363,28 @@ def bulk_update_channels(payload: M3uBulkUpdateRequest):
 
     changed = get_db().bulk_update_m3u_channels(payload.channel_ids, updates)
     return {"updated": changed, "summary": get_combined_summary()}
+
+
+@api_router.get("/groups")
+def list_groups(source_id: Optional[str] = Query(default=None)):
+    return {
+        "groups": get_db().list_m3u_groups(source_id=source_id or None),
+        "summary": get_combined_summary(),
+    }
+
+
+@api_router.post("/groups/toggle")
+def toggle_groups(payload: M3uGroupsToggleRequest):
+    updated = get_db().set_m3u_groups_enabled(
+        groups=payload.groups,
+        enabled=payload.enabled,
+        source_id=payload.source_id or None,
+    )
+    return {
+        "updated": updated,
+        "groups": get_db().list_m3u_groups(source_id=payload.source_id or None),
+        "summary": get_combined_summary(),
+    }
 
 
 @api_router.post("/auto-match")

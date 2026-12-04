@@ -502,6 +502,13 @@ class Database:
         updated = 0
         removed = 0
 
+        src = self.get_m3u_source(source_id)
+        disabled_groups = {
+            str(g).strip()
+            for g in ((src or {}).get("source_config") or {}).get("disabled_groups", [])
+            if str(g).strip()
+        }
+
         with self._conn() as conn:
             existing_rows = conn.execute(
                 "SELECT channel_key, id FROM m3u_channels WHERE source_id = ?",
@@ -550,6 +557,12 @@ class Database:
                     )
                     updated += 1
                 else:
+                    eff_group = (
+                        (ch.get("custom_group") or "").strip()
+                        or (ch.get("group_title") or "").strip()
+                        or "Uncategorized"
+                    )
+                    ch_enabled = bool(ch.get("enabled", True)) and (eff_group not in disabled_groups)
                     conn.execute(
                         """
                         INSERT INTO m3u_channels (
@@ -563,7 +576,7 @@ class Database:
                         (
                             source_id,
                             key,
-                            1 if ch.get("enabled", True) else 0,
+                            1 if ch_enabled else 0,
                             idx,
                             ch.get("name", ""),
                             ch.get("custom_name", ""),
@@ -598,6 +611,124 @@ class Database:
             )
 
         return {"total": len(seen_keys), "added": added, "updated": updated, "removed": removed}
+
+    def list_m3u_groups(self, source_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Return aggregated channel group stats (total, enabled, mapped) for M3U/Stalker sources."""
+        where_sql = ""
+        params: List[Any] = []
+        if source_id:
+            where_sql = "WHERE source_id = ?"
+            params.append(source_id)
+
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    COALESCE(NULLIF(TRIM(custom_group), ''), NULLIF(TRIM(group_title), ''), 'Uncategorized') AS grp,
+                    COUNT(*) AS total_count,
+                    SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS enabled_count,
+                    SUM(CASE WHEN enabled = 1 AND epg_profile_id IS NOT NULL AND epg_channel_id != '' THEN 1 ELSE 0 END) AS mapped_count,
+                    GROUP_CONCAT(DISTINCT source_id) AS source_ids_csv
+                FROM m3u_channels
+                {where_sql}
+                GROUP BY grp
+                ORDER BY LOWER(grp) ASC
+                """,
+                tuple(params),
+            ).fetchall()
+
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            total = int(r["total_count"] or 0)
+            en = int(r["enabled_count"] or 0)
+            mp = int(r["mapped_count"] or 0)
+            sids = sorted({s for s in (r["source_ids_csv"] or "").split(",") if s})
+            out.append(
+                {
+                    "group": r["grp"],
+                    "total_count": total,
+                    "enabled_count": en,
+                    "mapped_count": mp,
+                    "enabled": en > 0,
+                    "all_enabled": total > 0 and en == total,
+                    "source_ids": sids,
+                }
+            )
+        return out
+
+    def set_m3u_groups_enabled(
+        self,
+        groups: List[str],
+        enabled: bool,
+        source_id: Optional[str] = None,
+    ) -> int:
+        """Enable or disable all channels in the given group(s) and persist disabled_groups for refreshes."""
+        clean_groups = sorted({(g or "").strip() for g in groups if (g or "").strip()})
+        if not clean_groups:
+            return 0
+
+        now = utc_now_iso()
+        grp_expr = "COALESCE(NULLIF(TRIM(custom_group), ''), NULLIF(TRIM(group_title), ''), 'Uncategorized')"
+        total_updated = 0
+        affected_sources: set[str] = set()
+
+        with self._conn() as conn:
+            # Chunk IN-clauses to stay safely below SQLite's bind parameter limit
+            chunk_size = 400
+            for i in range(0, len(clean_groups), chunk_size):
+                chunk = clean_groups[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+
+                if source_id:
+                    affected_sources.add(source_id)
+                    cur = conn.execute(
+                        f"UPDATE m3u_channels SET enabled = ?, updated_at = ? WHERE source_id = ? AND {grp_expr} IN ({placeholders})",
+                        (1 if enabled else 0, now, source_id, *chunk),
+                    )
+                else:
+                    src_rows = conn.execute(
+                        f"SELECT DISTINCT source_id FROM m3u_channels WHERE {grp_expr} IN ({placeholders})",
+                        tuple(chunk),
+                    ).fetchall()
+                    for sr in src_rows:
+                        affected_sources.add(sr["source_id"])
+                    cur = conn.execute(
+                        f"UPDATE m3u_channels SET enabled = ?, updated_at = ? WHERE {grp_expr} IN ({placeholders})",
+                        (1 if enabled else 0, now, *chunk),
+                    )
+                total_updated += cur.rowcount
+
+            # Persist disabled_groups inside source_config so future refreshes keep them disabled
+            for sid in affected_sources:
+                row = conn.execute(
+                    "SELECT source_config FROM m3u_sources WHERE id = ?",
+                    (sid,),
+                ).fetchone()
+                if not row:
+                    continue
+                try:
+                    cfg = json.loads(row["source_config"] or "{}")
+                    if not isinstance(cfg, dict):
+                        cfg = {}
+                except json.JSONDecodeError:
+                    cfg = {}
+                existing_disabled = {
+                    str(g).strip() for g in (cfg.get("disabled_groups") or []) if str(g).strip()
+                }
+                if enabled:
+                    existing_disabled.difference_update(clean_groups)
+                else:
+                    existing_disabled.update(clean_groups)
+                if existing_disabled:
+                    cfg["disabled_groups"] = sorted(existing_disabled)
+                else:
+                    cfg.pop("disabled_groups", None)
+                conn.execute(
+                    "UPDATE m3u_sources SET source_config = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(cfg), now, sid),
+                )
+
+        return total_updated
 
     def list_m3u_channels(
         self,

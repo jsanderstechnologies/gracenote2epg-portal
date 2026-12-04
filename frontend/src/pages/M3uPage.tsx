@@ -25,6 +25,7 @@ import {
   SlidersHorizontal,
   Tv,
   PlugZap,
+  FolderKanban,
 } from 'lucide-react';
 import { api, copyToClipboard, formatDateTime } from '../api/client';
 import { XtreamCard } from '../components/XtreamCard';
@@ -33,6 +34,7 @@ import type {
   EpgChannel,
   M3uChannel,
   M3uCombinedSummary,
+  M3uGroupItem,
   M3uOutputConfig,
   M3uSource,
   StalkerSourceConfig,
@@ -144,6 +146,13 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
     detail?: StalkerTestResult;
   } | null>(null);
 
+  // Groups Manager Panel
+  const [showGroupsPanel, setShowGroupsPanel] = useState(false);
+  const [groupItems, setGroupItems] = useState<M3uGroupItem[]>([]);
+  const [groupSearch, setGroupSearch] = useState('');
+  const [groupViewFilter, setGroupViewFilter] = useState<'all' | 'enabled' | 'disabled'>('all');
+  const [togglingGroups, setTogglingGroups] = useState(false);
+
   // Auto-Match Panel
   const [showAutoMatch, setShowAutoMatch] = useState(false);
   const [selectedProfiles, setSelectedProfiles] = useState<string[]>([]);
@@ -176,7 +185,7 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
 
   const loadAll = async () => {
     try {
-      const [sumRes, chRes] = await Promise.all([
+      const [sumRes, chRes, grpRes] = await Promise.all([
         api.getM3uSummary(),
         api.listM3uChannels({
           source_id: sourceFilter || undefined,
@@ -184,6 +193,7 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
           status: statusFilter,
           q: search || undefined,
         }),
+        api.listM3uGroups(sourceFilter || undefined),
       ]);
       setSources(sumRes.sources);
       setSummary(chRes.summary);
@@ -192,6 +202,7 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
       }
       setChannels(chRes.channels);
       setGroups(chRes.groups);
+      setGroupItems(grpRes.groups);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load M3U data');
     } finally {
@@ -218,6 +229,39 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
     }
     return map;
   }, [catalog]);
+
+  const filteredGroupItems = useMemo(() => {
+    const q = groupSearch.trim().toLowerCase();
+    return groupItems.filter((g) => {
+      if (groupViewFilter === 'enabled' && !g.enabled) return false;
+      if (groupViewFilter === 'disabled' && g.enabled) return false;
+      if (q && !g.group.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [groupItems, groupSearch, groupViewFilter]);
+
+  const handleToggleGroups = async (targetGroups: string[], enabled: boolean) => {
+    if (targetGroups.length === 0) return;
+    setTogglingGroups(true);
+    try {
+      const res = await api.toggleM3uGroups({
+        groups: targetGroups,
+        enabled,
+        source_id: sourceFilter || null,
+      });
+      setGroupItems(res.groups);
+      setSummary(res.summary);
+      notify(
+        'success',
+        `${enabled ? 'Enabled' : 'Disabled'} ${targetGroups.length} group(s) (${res.updated} channel(s))`
+      );
+      await loadAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to update groups');
+    } finally {
+      setTogglingGroups(false);
+    }
+  };
 
   const handleOutputConfigChange = async (patch: Partial<M3uOutputConfig>) => {
     const next: M3uOutputConfig = { ...outputConfig, ...patch };
@@ -606,6 +650,18 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
+            onClick={() => setShowGroupsPanel((v) => !v)}
+            disabled={sources.length === 0}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition disabled:opacity-40 cursor-pointer ${
+              showGroupsPanel
+                ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200'
+                : 'border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200'
+            }`}
+          >
+            <FolderKanban className="w-4 h-4 text-emerald-400" />
+            Manage Groups{groupItems.length > 0 ? ` (${groupItems.filter((g) => g.enabled).length}/${groupItems.length})` : ''}
+          </button>
+          <button
             onClick={() => setShowAutoMatch((v) => !v)}
             disabled={sources.length === 0}
             className="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 disabled:opacity-40 px-3.5 py-2 text-xs font-medium text-sky-300 transition cursor-pointer"
@@ -795,6 +851,148 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
       {/* Xtream Codes Server Card */}
       <XtreamCard notify={notify} />
 
+      {/* Groups Enable/Disable Manager */}
+      {showGroupsPanel && sources.length > 0 && (
+        <section className="rounded-2xl border border-emerald-500/35 bg-emerald-950/15 p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                <FolderKanban className="w-4 h-4 text-emerald-400" />
+                Enable / Disable Playlist Groups
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Toggle entire M3U or Stalker categories on or off. Disabled groups stay excluded from outputs and remain disabled on future refreshes.
+              </p>
+            </div>
+            <button
+              onClick={() => setShowGroupsPanel(false)}
+              className="text-slate-400 hover:text-white self-start sm:self-center cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <select
+              value={sourceFilter}
+              onChange={(e) => setSourceFilter(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-emerald-500 focus:outline-none"
+            >
+              <option value="">All Sources ({sources.length})</option>
+              {sources.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name} ({s.source_type.toUpperCase()})
+                </option>
+              ))}
+            </select>
+
+            <div className="relative flex-1 min-w-[180px]">
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2" />
+              <input
+                value={groupSearch}
+                onChange={(e) => setGroupSearch(e.target.value)}
+                placeholder="Search groups (e.g. USA, Sports, News)…"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
+              {(['all', 'enabled', 'disabled'] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => setGroupViewFilter(tab)}
+                  className={`px-2.5 py-1 rounded-md capitalize cursor-pointer ${
+                    groupViewFilter === tab
+                      ? 'bg-emerald-500/20 text-emerald-200 font-medium'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {tab}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={togglingGroups || filteredGroupItems.length === 0}
+                onClick={() =>
+                  handleToggleGroups(
+                    filteredGroupItems.map((g) => g.group),
+                    true
+                  )
+                }
+                className="px-2.5 py-1.5 rounded-lg bg-emerald-600/80 hover:bg-emerald-500 disabled:opacity-40 text-xs font-medium text-white cursor-pointer"
+              >
+                Enable {groupSearch || groupViewFilter !== 'all' ? `Shown (${filteredGroupItems.length})` : 'All'}
+              </button>
+              <button
+                type="button"
+                disabled={togglingGroups || filteredGroupItems.length === 0}
+                onClick={() =>
+                  handleToggleGroups(
+                    filteredGroupItems.map((g) => g.group),
+                    false
+                  )
+                }
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-medium text-slate-200 cursor-pointer"
+              >
+                Disable {groupSearch || groupViewFilter !== 'all' ? `Shown (${filteredGroupItems.length})` : 'All'}
+              </button>
+            </div>
+          </div>
+
+          {filteredGroupItems.length === 0 ? (
+            <div className="text-xs text-slate-400 py-6 text-center">
+              No groups match your current filter.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-[380px] overflow-y-auto pr-1">
+              {filteredGroupItems.map((g) => (
+                <div
+                  key={g.group}
+                  className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 transition ${
+                    g.enabled
+                      ? 'border-emerald-500/30 bg-slate-900/80'
+                      : 'border-slate-800 bg-slate-950/60 opacity-65'
+                  }`}
+                >
+                  <label className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={g.enabled}
+                      disabled={togglingGroups}
+                      onChange={(e) => handleToggleGroups([g.group], e.target.checked)}
+                      className="rounded border-slate-600 bg-slate-950 text-emerald-500 shrink-0 cursor-pointer"
+                    />
+                    <div className="min-w-0">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          setGroupFilter(g.group);
+                        }}
+                        className="text-xs font-medium text-white hover:text-sky-300 truncate block text-left max-w-full cursor-pointer"
+                        title={`Filter channel table to "${g.group}"`}
+                      >
+                        {g.group}
+                      </button>
+                      <div className="text-[10px] text-slate-400">
+                        {g.enabled_count}/{g.total_count} ch
+                        {g.mapped_count > 0 && (
+                          <span className="text-emerald-300 ml-1.5">· {g.mapped_count} mapped</span>
+                        )}
+                      </div>
+                    </div>
+                  </label>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Auto-Match Drawer */}
       {showAutoMatch && (
         <section className="rounded-2xl border border-sky-500/40 bg-sky-950/20 p-5 space-y-4">
@@ -930,6 +1128,17 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
               <div className="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-800/80">
                 <span>Updated {formatDateTime(src.last_refreshed_at)}</span>
                 <div className="flex items-center gap-1">
+                  <button
+                    onClick={() => {
+                      setSourceFilter(src.id);
+                      setShowGroupsPanel(true);
+                    }}
+                    disabled={busy}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300 cursor-pointer"
+                    title="Enable or disable channel groups in this playlist"
+                  >
+                    <FolderKanban className="w-3 h-3" /> Groups
+                  </button>
                   {src.source_type === 'stalker' && (
                     <button
                       onClick={() => openEditStalkerSource(src)}

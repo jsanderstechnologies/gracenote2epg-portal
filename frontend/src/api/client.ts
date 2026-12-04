@@ -14,6 +14,7 @@ import type {
   LogTailResponse,
   M3uChannel,
   M3uCombinedSummary,
+  M3uGroupItem,
   M3uOutputConfig,
   M3uSource,
   ProfileConfigResponse,
@@ -439,6 +440,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  listM3uGroups: (sourceId?: string) => {
+    const qs = sourceId ? `?source_id=${encodeURIComponent(sourceId)}` : '';
+    return request<{ groups: M3uGroupItem[]; summary: M3uCombinedSummary }>(`/api/m3u/groups${qs}`);
+  },
+  toggleM3uGroups: (payload: { groups: string[]; enabled: boolean; source_id?: string | null }) =>
+    request<{ updated: number; groups: M3uGroupItem[]; summary: M3uCombinedSummary }>(
+      '/api/m3u/groups/toggle',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
   autoMatchM3u: (payload: {
     source_id?: string | null;
     profile_ids?: string[];

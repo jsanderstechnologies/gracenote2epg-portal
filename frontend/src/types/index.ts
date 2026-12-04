@@ -357,6 +357,16 @@ export interface M3uOutputConfig {
   auto_match_on_import: boolean;
 }
 
+export interface M3uGroupItem {
+  group: string;
+  total_count: number;
+  enabled_count: number;
+  mapped_count: number;
+  enabled: boolean;
+  all_enabled: boolean;
+  source_ids: string[];
+}
+
 export interface M3uCombinedSummary {
   sources_count: number;
   enabled_sources_count: number;

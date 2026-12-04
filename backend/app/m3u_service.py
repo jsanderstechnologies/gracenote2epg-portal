@@ -195,12 +195,15 @@ def create_or_update_m3u_source(
     _m3u_file_path(clean_id).write_text(text, encoding="utf-8")
 
     db = get_db()
+    existing = db.get_m3u_source(clean_id)
+    preserved_cfg = dict((existing or {}).get("source_config") or {})
     db.upsert_m3u_source(
         source_id=clean_id,
         name=(name or clean_id).strip(),
         source_type=source_type,
         url=url.strip(),
         enabled=True,
+        source_config=preserved_cfg,
     )
     sync_stats = db.sync_m3u_channels(clean_id, parsed)
     auto_match_result = None
@@ -225,6 +228,11 @@ def create_or_update_stalker_source(
         cfg["api_endpoint"] = meta["api_endpoint"]
 
     db = get_db()
+    existing = db.get_m3u_source(clean_id)
+    existing_disabled = ((existing or {}).get("source_config") or {}).get("disabled_groups")
+    if isinstance(existing_disabled, list) and existing_disabled:
+        cfg["disabled_groups"] = existing_disabled
+
     db.upsert_m3u_source(
         source_id=clean_id,
         name=(name or clean_id).strip(),
@@ -257,8 +265,10 @@ def refresh_m3u_source(source_id: str) -> Dict[str, Any]:
         client = StalkerClient(cfg)
         parsed, meta = client.fetch_channels(source_id)
         if meta.get("api_endpoint") and meta["api_endpoint"] != cfg.get("api_endpoint"):
-            cfg["api_endpoint"] = meta["api_endpoint"]
-            db.update_m3u_source(source_id, source_config=cfg)
+            merged_cfg = dict(src.get("source_config") or {})
+            merged_cfg.update(cfg)
+            merged_cfg["api_endpoint"] = meta["api_endpoint"]
+            db.update_m3u_source(source_id, source_config=merged_cfg)
         invalidate_stalker_token(source_id)
         sync_stats = db.sync_m3u_channels(source_id, parsed)
         auto_match_result = None
@@ -403,6 +413,8 @@ def auto_match_m3u_channels(
     unmatched = 0
 
     for ch in channels:
+        if not ch.get("enabled", True):
+            continue
         if not overwrite_existing and ch.get("epg_profile_id") and ch.get("epg_channel_id"):
             already_mapped += 1
             continue
