@@ -15,8 +15,12 @@ from .m3u_service import (
     NOISE_WORDS_RE,
     _callsign_variants,
     _norm_chno,
+    extract_logo_asset_id,
+    extract_logo_hint,
+    extract_tvg_id_parts,
     format_epg_channel_name,
 )
+from .profiles import read_config
 from .xmltv_service import browse_xmltv_channels
 
 ALIAS_EXPANSIONS: Dict[str, Tuple[str, ...]] = {
@@ -299,14 +303,34 @@ def test_ai_connection(override_config: Optional[Dict[str, Any]] = None) -> Dict
 
 
 def _build_epg_entries(profile_ids: List[str]) -> List[Dict[str, Any]]:
+    db = get_db()
     entries: List[Dict[str, Any]] = []
     for pid in profile_ids:
+        prof_row = db.get_profile(pid) or {"name": pid}
+        prof_label = prof_row.get("name") or pid
+        try:
+            pcfg = read_config(pid).get("settings", {})
+            zcode = str(pcfg.get("zipcode") or "").strip()
+            lineup = str(pcfg.get("lineupid") or "").strip()
+            ctx_parts = [p for p in (zcode, lineup if lineup and lineup != "auto" else "") if p]
+            profile_context = f"{prof_label} ({' · '.join(ctx_parts)})" if ctx_parts else prof_label
+        except Exception:
+            profile_context = prof_label
+
         for ch in browse_xmltv_channels(pid):
             cid = ch["channel_id"]
+            sid = (ch.get("station_id") or "").strip()
             key = f"{pid}::{cid}"
             display = format_epg_channel_name(ch, style="clean")
             chno = (ch.get("channel_number") or "").strip()
             call_sign = (ch.get("call_sign") or "").strip()
+            affiliate = (ch.get("affiliate") or "").strip()
+            icon = (ch.get("icon") or "").strip()
+            logo_asset = extract_logo_asset_id(icon)
+            logo_hint = extract_logo_hint(icon)
+            sample_titles = [t for t in (ch.get("sample_titles") or []) if t][:3]
+            sample_categories = [c for c in (ch.get("sample_categories") or []) if c][:3]
+
             all_names = [
                 d.strip()
                 for d in (ch.get("display_names") or [])
@@ -321,20 +345,70 @@ def _build_epg_entries(profile_ids: List[str]) -> List[Dict[str, Any]]:
             cs_tokens = set(_callsign_variants(call_sign))
             for dn in all_names:
                 cs_tokens.update(_callsign_variants(dn))
-            words = set(_tokenize_words(f"{call_sign} {' '.join(all_names)}"))
+            if affiliate:
+                cs_tokens.update(_callsign_variants(affiliate))
+            if logo_hint and not (logo_hint.startswith("s") and logo_hint[1:].isdigit()):
+                cs_tokens.update(_callsign_variants(logo_hint))
+
+            words = set(
+                _tokenize_words(
+                    " ".join(
+                        [
+                            call_sign,
+                            affiliate,
+                            *all_names,
+                            logo_hint,
+                            *sample_categories,
+                            *sample_titles,
+                        ]
+                    )
+                )
+            )
+            cat_words = set(_tokenize_words(" ".join(sample_categories)))
+            show_words = set(_tokenize_words(" ".join(sample_titles)))
+
+            # Compact structured candidate object sent to the LLM with ALL available EPG fields
+            llm_candidate: Dict[str, Any] = {
+                "epg_key": key,
+                "profile": profile_context,
+                "call_sign": call_sign,
+            }
+            if chno:
+                llm_candidate["chno"] = chno
+            if affiliate:
+                llm_candidate["affiliate"] = affiliate
+            if all_names:
+                llm_candidate["display_names"] = all_names[:4]
+            if sid:
+                llm_candidate["station_id"] = sid
+            if logo_hint:
+                llm_candidate["logo_hint"] = logo_hint
+            if sample_categories:
+                llm_candidate["categories"] = sample_categories
+            if sample_titles:
+                llm_candidate["sample_shows"] = sample_titles
+
             entries.append(
                 {
                     "epg_key": key,
                     "profile_id": pid,
+                    "profile_context": profile_context,
                     "channel_id": cid,
+                    "station_id": sid.lower(),
                     "channel_number": chno,
                     "norm_chno": _norm_chno(chno),
                     "call_sign": call_sign,
+                    "affiliate": affiliate,
+                    "logo_asset": logo_asset,
+                    "logo_hint": logo_hint,
                     "display": display,
                     "label": label,
                     "cs_tokens": cs_tokens,
                     "words": words,
-                    "search_str": f"{call_sign} {' '.join(all_names)}".lower(),
+                    "cat_words": cat_words,
+                    "show_words": show_words,
+                    "search_str": f"{call_sign} {affiliate} {' '.join(all_names)}".lower(),
+                    "llm_candidate": llm_candidate,
                 }
             )
     return entries
@@ -345,26 +419,49 @@ def _shortlist_candidates(
     epg_entries: List[Dict[str, Any]],
     limit: int = 12,
 ) -> List[Dict[str, Any]]:
-    """Rank EPG entries by fuzzy/callsign/network relevance to keep LLM prompts compact & accurate."""
+    """Rank EPG entries using ALL available playlist & EPG fields to keep LLM prompts compact & accurate."""
     raw_name = (m3u_ch.get("custom_name") or m3u_ch.get("name") or "").strip()
+    orig_name = (m3u_ch.get("name") or "").strip()
+    tvg_name = (m3u_ch.get("tvg_name") or "").strip()
     tvg_id = (m3u_ch.get("tvg_id") or "").strip()
-    chno = _norm_chno(m3u_ch.get("custom_chno") or m3u_ch.get("tvg_chno") or "")
+    eff_group = (m3u_ch.get("custom_group") or m3u_ch.get("group_title") or "").strip()
+    logo_url = (m3u_ch.get("custom_logo") or m3u_ch.get("tvg_logo") or "").strip()
+    logo_asset = extract_logo_asset_id(logo_url)
+    logo_hint = extract_logo_hint(logo_url)
+    tid_tokens, tid_chno = extract_tvg_id_parts(tvg_id)
+    chno = _norm_chno(m3u_ch.get("custom_chno") or m3u_ch.get("tvg_chno") or tid_chno or "")
 
-    # Extract parenthesized callsigns like "USA - ABC 10 WICHITA KS (KAKE)" -> "kake"
-    parens = re.findall(r"\(([^)]+)\)", raw_name)
-    ch_cs_tokens = set(_callsign_variants(raw_name))
-    for p in parens:
-        ch_cs_tokens.update(_callsign_variants(p))
-    if tvg_id:
-        ch_cs_tokens.update(_callsign_variants(tvg_id.split(".")[0]))
-    ch_words = set(_tokenize_words(f"{raw_name} {tvg_id}"))
-    ch_networks = ch_words & NETWORK_HINTS
-    clean_name_low = COUNTRY_PREFIX_RE.sub("", raw_name).strip().lower()
+    # Gather callsign tokens across ALL text fields (name, custom_name, tvg_name, tvg_id, logo_hint)
+    ch_cs_tokens: set[str] = set()
+    for field_val in (raw_name, orig_name, tvg_name, tvg_id, logo_hint):
+        if not field_val:
+            continue
+        ch_cs_tokens.update(_callsign_variants(field_val))
+        for paren in re.findall(r"[\(\[]([^\)\]]+)[\)\]]", field_val):
+            ch_cs_tokens.update(_callsign_variants(paren))
+    for t in tid_tokens:
+        ch_cs_tokens.update(_callsign_variants(t))
+
+    ch_words = set(_tokenize_words(f"{raw_name} {orig_name} {tvg_name} {tvg_id} {logo_hint}"))
+    group_words = set(_tokenize_words(eff_group))
+    ch_networks = (ch_words | group_words) & NETWORK_HINTS
+    clean_name_low = COUNTRY_PREFIX_RE.sub("", f"{raw_name} {tvg_name}".strip()).strip().lower()
+    tid_token_set = set(tid_tokens)
+
+    wants_west = bool(re.search(r"\b(west|pacific|pst|pdt)\b", f"{raw_name} {tvg_name} {eff_group}", re.IGNORECASE))
+    wants_east = bool(re.search(r"\b(east|eastern|est|edt)\b", f"{raw_name} {tvg_name} {eff_group}", re.IGNORECASE))
 
     scored: List[Tuple[float, Dict[str, Any]]] = []
     for e in epg_entries:
         score = 0.0
-        # 1. Callsign token overlap (huge signal)
+
+        # 0. Exact station ID / Gracenote logo asset ID match (strongest possible signal)
+        if logo_asset and (logo_asset == e["logo_asset"] or logo_asset == e["station_id"]):
+            score += 2.0
+        if e["station_id"] and e["station_id"] in tid_token_set:
+            score += 2.0
+
+        # 1. Callsign token overlap across name, tvg_name, tvg_id, logo_hint
         common_cs = ch_cs_tokens & e["cs_tokens"]
         if common_cs:
             max_len = max(len(t) for t in common_cs)
@@ -377,20 +474,30 @@ def _shortlist_candidates(
         if ch_networks and (ch_networks & e["words"]):
             score += 0.65
 
-        # 3. General word overlap
+        # 3. General word overlap (includes sample_shows & display_names!)
         if ch_words and e["words"]:
             overlap = len(ch_words & e["words"])
             if overlap:
-                score += min(0.7, overlap * 0.25)
+                score += min(0.75, overlap * 0.25)
 
-        # 4. Channel number match
+        # 4. Group <-> EPG category alignment (e.g. "USA Sports" <-> "Sports", "News" <-> "News")
+        if group_words and e["cat_words"] and (group_words & e["cat_words"]):
+            score += 0.25
+
+        # 5. Channel number match (custom_chno / tvg_chno / embedded Zap2it tvg-id chno)
         if chno and e["norm_chno"] and chno == e["norm_chno"]:
-            score += 0.4
+            score += 0.45
 
-        # 5. Substring / SequenceMatcher similarity
+        # 6. Substring / SequenceMatcher similarity
         if clean_name_low and e["search_str"]:
             ratio = difflib.SequenceMatcher(None, clean_name_low, e["search_str"]).ratio()
             score += ratio * 0.45
+
+        # 7. East / West feed hint alignment
+        if wants_west and re.search(r"(west|\bw\b|hdp\b|p\b)", e["search_str"]):
+            score += 0.15
+        elif wants_east and re.search(r"(east|\be\b|hde\b)", e["search_str"]):
+            score += 0.15
 
         if score > 0.12:
             scored.append((score, e))
@@ -402,17 +509,22 @@ def _shortlist_candidates(
 SYSTEM_PROMPT = """You are an expert TV / IPTV EPG channel matcher.
 Your job is to match each IPTV playlist channel to the SINGLE BEST corresponding XMLTV EPG channel from its provided candidates (or omit it if there is no confident match).
 
+Use ALL available fields on both sides — never rely on channel name alone:
+- Playlist fields: `name`, `custom_name`, `tvg_name`, `tvg_id` (may contain callsigns or Zap2it/Gracenote station IDs), `chno`, `group` (country/region/genre), `source`, and `logo_hint` (filename or Gracenote `s<station_id>` asset ID).
+- EPG fields: `profile` (name + zipcode/lineup), `chno`, `call_sign`, `affiliate`, `display_names`, `station_id`, `logo_hint`, `categories`, and `sample_shows` (real programmes airing on that channel).
+
 Rules:
 1. Only choose an `epg_key` that appears verbatim in the provided EPG candidates for that channel (or shared EPG catalog). NEVER invent an `epg_key`.
 2. Pay close attention to:
-   - Callsigns (e.g., KAKE, WRDW, WCBS, KGTV, ESPNHD, HBOE, TBSW)
-   - Network affiliates & cities (e.g., "ABC 10 Wichita" -> "KAKE (ABC)", "CBS 12 Augusta" -> "WRDW (CBS)")
+   - Exact `station_id` or Gracenote `logo_hint` (`s12345`) matches
+   - Callsigns & parenthesized tags (e.g., KAKE, WRDW, WCBS, KGTV, ESPNHD, HBOE, TBSW)
+   - Network affiliates, cities, and EPG `profile` zipcodes / `sample_shows` (e.g., "ABC 10 Wichita" -> "KAKE (ABC)" airing "KAKE News")
    - Common channel aliases (e.g., FS1 = Fox Sports 1, TCM = Turner Classic Movies, HMM = Hallmark Mystery, ID = Investigation Discovery, FBN = Fox Business)
-   - East vs West feeds (prefer matching East/West if indicated; if unspecified, prefer East/primary feed)
-   - Do NOT match a completely different city's local affiliate just because both are ABC/CBS/NBC/FOX unless the city/callsign/channel number matches!
+   - Genre/category agreement (`group` vs `categories` / `sample_shows`) and East vs West feeds
+   - Do NOT match a completely different city's local affiliate just because both are ABC/CBS/NBC/FOX unless the city, callsign, station_id, or channel number matches!
 3. Assign a realistic `confidence` score from 0.0 to 1.0:
-   - 0.90-1.00: Exact channel/callsign/city-affiliate match
-   - 0.75-0.89: Strong alias/brand match
+   - 0.90-1.00: Exact station_id/logo/callsign/city-affiliate match
+   - 0.75-0.89: Strong multi-field alias/brand/show match
    - <0.75: Uncertain — omit or assign low confidence.
 4. Reply ONLY with valid JSON matching this schema:
 {
@@ -421,7 +533,7 @@ Rules:
       "channel_id": 123,
       "epg_key": "profile_id::epg_channel_id",
       "confidence": 0.95,
-      "reason": "Brief 4-10 word explanation"
+      "reason": "Brief 4-10 word explanation citing matched fields"
     }
   ]
 }"""
@@ -508,7 +620,7 @@ def ai_match_m3u_channels(
 
     use_shared_catalog = len(epg_entries) <= 80
     shared_catalog_compact = (
-        [{"epg_key": e["epg_key"], "label": e["label"]} for e in epg_entries]
+        [e["llm_candidate"] for e in epg_entries]
         if use_shared_catalog
         else []
     )
@@ -528,20 +640,37 @@ def ai_match_m3u_channels(
                 or (ch.get("group_title") or "").strip()
                 or "Uncategorized"
             )
+            orig_name = (ch.get("name") or "").strip()
+            custom_name = (ch.get("custom_name") or "").strip()
+            tvg_name = (ch.get("tvg_name") or "").strip()
+            tvg_id = (ch.get("tvg_id") or "").strip()
+            chno = (ch.get("custom_chno") or ch.get("tvg_chno") or "").strip()
+            source_name = (ch.get("source_name") or ch.get("source_id") or "").strip()
+            logo_hint = extract_logo_hint(ch.get("custom_logo") or ch.get("tvg_logo") or "")
+
             item: Dict[str, Any] = {
                 "channel_id": ch["id"],
-                "name": (ch.get("custom_name") or ch.get("name") or "").strip(),
+                "name": custom_name or orig_name,
                 "group": eff_group,
-                "chno": (ch.get("custom_chno") or ch.get("tvg_chno") or "").strip(),
-                "tvg_id": (ch.get("tvg_id") or "").strip(),
             }
+            if custom_name and orig_name and custom_name.lower() != orig_name.lower():
+                item["orig_name"] = orig_name
+            if tvg_name and tvg_name.lower() != (custom_name or orig_name).lower():
+                item["tvg_name"] = tvg_name
+            if tvg_id:
+                item["tvg_id"] = tvg_id
+            if chno:
+                item["chno"] = chno
+            if source_name:
+                item["source"] = source_name
+            if logo_hint:
+                item["logo_hint"] = logo_hint
+
             if not use_shared_catalog:
                 cands = _shortlist_candidates(ch, epg_entries, limit=12)
                 if not cands:
                     continue
-                item["candidates"] = [
-                    {"epg_key": c["epg_key"], "label": c["label"]} for c in cands
-                ]
+                item["candidates"] = [c["llm_candidate"] for c in cands]
                 allowed_keys_for_ch[ch["id"]] = {c["epg_key"] for c in cands}
             else:
                 allowed_keys_for_ch[ch["id"]] = set(epg_by_key.keys())

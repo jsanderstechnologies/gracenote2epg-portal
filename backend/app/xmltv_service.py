@@ -29,7 +29,7 @@ GRACENOTE_HEADERS = {
 _INDEX_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
 _INDEX_LOCKS_GUARD = threading.Lock()
 _INDEX_LOCKS: Dict[str, threading.Lock] = {}
-_INDEX_SCHEMA_VERSION = 1
+_INDEX_SCHEMA_VERSION = 2
 
 
 def _get_file_lock(key: str) -> threading.Lock:
@@ -128,6 +128,8 @@ def _load_or_build_xmltv_index(profile_id: str) -> Dict[str, Any]:
         # Single streaming pass computing BOTH summary and sorted channels with root.clear()
         channels_map: Dict[str, Dict[str, Any]] = {}
         counts: Dict[str, int] = {}
+        sample_titles: Dict[str, List[str]] = {}
+        sample_categories: Dict[str, List[str]] = {}
         programmes = 0
         earliest: Optional[str] = None
         latest: Optional[str] = None
@@ -150,6 +152,20 @@ def _load_or_build_xmltv_index(profile_id: str) -> Dict[str, Any]:
                     programmes += 1
                     ch = elem.attrib.get("channel", "")
                     counts[ch] = counts.get(ch, 0) + 1
+                    # Capture up to 3 distinct show titles & categories per channel for richer EPG matching
+                    t_list = sample_titles.setdefault(ch, [])
+                    if len(t_list) < 3:
+                        t_text = (elem.findtext("title") or "").strip()[:60]
+                        if t_text and t_text not in t_list:
+                            t_list.append(t_text)
+                    c_list = sample_categories.setdefault(ch, [])
+                    if len(c_list) < 3:
+                        for cat_el in elem.findall("category"):
+                            c_text = (cat_el.text or "").strip()[:30]
+                            if c_text and c_text not in c_list:
+                                c_list.append(c_text)
+                                if len(c_list) >= 3:
+                                    break
                     start_s = elem.attrib.get("start")
                     stop_s = elem.attrib.get("stop")
                     if start_s and (earliest is None or start_s < earliest):
@@ -165,6 +181,8 @@ def _load_or_build_xmltv_index(profile_id: str) -> Dict[str, Any]:
         channels_list: List[Dict[str, Any]] = []
         for cid, meta in channels_map.items():
             meta["programme_count"] = counts.get(cid, 0)
+            meta["sample_titles"] = sample_titles.get(cid, [])
+            meta["sample_categories"] = sample_categories.get(cid, [])
             channels_list.append(meta)
         channels_list.sort(key=_channel_sort_key)
 
@@ -233,13 +251,24 @@ def _extract_channel_meta(elem: ET.Element) -> Dict[str, Any]:
         # Prefer the standalone callsign (typically last non-numeric display-name)
         call_sign = non_num[-1]
 
+    primary_name = names[0] if names else cid
+    affiliate = ""
+    for n in non_num:
+        if n == primary_name or n.lower() == call_sign.lower():
+            continue
+        if n.replace(".", "", 1).isdigit():
+            continue
+        affiliate = n
+        break
+
     return {
         "channel_id": cid,
         "station_id": station_id,
         "display_names": names,
-        "primary_name": names[0] if names else cid,
+        "primary_name": primary_name,
         "channel_number": ch_num,
-        "call_sign": call_sign or (names[0] if names else cid),
+        "call_sign": call_sign or primary_name,
+        "affiliate": affiliate,
         "icon": icon,
     }
 

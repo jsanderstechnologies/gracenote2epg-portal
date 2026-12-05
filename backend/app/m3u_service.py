@@ -10,6 +10,7 @@ import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlparse
 from xml.sax.saxutils import escape as xml_escape
 
 import requests
@@ -368,6 +369,86 @@ def _norm_chno(val: str) -> str:
         return s.lstrip("0") or s
 
 
+GENERIC_LOGO_STEMS = {
+    "logo",
+    "icon",
+    "default",
+    "channel",
+    "image",
+    "img",
+    "thumb",
+    "noimage",
+    "placeholder",
+    "tv",
+    "live",
+}
+
+
+def extract_logo_asset_id(logo_url: str) -> str:
+    """Extract Gracenote / TMS numeric station asset ID from logo URLs (e.g. '.../s10101_h3_aa.png' -> '10101')."""
+    raw = (logo_url or "").strip()
+    if not raw:
+        return ""
+    path = unquote(urlparse(raw).path or raw)
+    m = re.search(r"/s(\d{4,7})(?:[_.?]|$)", path, flags=re.IGNORECASE)
+    if m:
+        return m.group(1)
+    return ""
+
+
+def extract_logo_hint(logo_url: str) -> str:
+    """Extract a clean channel/station hint from a logo URL filename, ignoring generic names and hashes."""
+    raw = (logo_url or "").strip()
+    if not raw:
+        return ""
+    asset_id = extract_logo_asset_id(raw)
+    if asset_id:
+        return f"s{asset_id}"
+    path = unquote(urlparse(raw).path or "").rstrip("/")
+    if not path:
+        return ""
+    fname = path.rsplit("/", 1)[-1]
+    stem = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", fname).strip()
+    if not stem or len(stem) < 2 or len(stem) > 48:
+        return ""
+    low = stem.lower()
+    if low in GENERIC_LOGO_STEMS or low.isdigit():
+        return ""
+    # Skip random hex hashes (MD5/SHA1/UUIDs)
+    hex_only = re.sub(r"[-_]", "", low)
+    if len(hex_only) >= 16 and re.fullmatch(r"[0-9a-f]+", hex_only):
+        return ""
+    return stem
+
+
+def extract_tvg_id_parts(tvg_id: str) -> Tuple[List[str], str]:
+    """Extract candidate ID tokens and optional embedded channel number from tvg-id.
+
+    Handles formats like '10101.gracenote2epg', 'I206.30303.zap2it.com', 'KGTV.us', 'espn2.hd'.
+    """
+    tid = (tvg_id or "").strip()
+    if not tid:
+        return [], ""
+    low = tid.lower()
+    tokens: List[str] = [low]
+    embedded_chno = ""
+
+    # Zap2it / SchedulesDirect format: I<chno>.<station_id>.zap2it.com or I<chno>.<station_id>.schedulesdirect.org
+    m_zap = re.match(r"^i(\d+(?:\.\d+)?)\.(\d{4,8})\.", low)
+    if m_zap:
+        embedded_chno = _norm_chno(m_zap.group(1))
+        tokens.append(m_zap.group(2))
+
+    for part in re.split(r"[.\s@:/]+", low):
+        part = part.strip()
+        if not part or part in ("com", "org", "net", "tv", "us", "ca", "uk", "hd", "sd", "gracenote2epg", "zap2it", "schedulesdirect"):
+            continue
+        if part not in tokens:
+            tokens.append(part)
+
+    return tokens, embedded_chno
+
+
 def auto_match_m3u_channels(
     source_id: Optional[str] = None,
     profile_ids: Optional[List[str]] = None,
@@ -375,16 +456,17 @@ def auto_match_m3u_channels(
     overwrite_existing: bool = False,
     groups: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Automatically match enabled M3U/Stalker channels in enabled groups against EPG profiles."""
+    """Automatically match enabled M3U/Stalker channels in enabled groups using all available fields."""
     db = get_db()
     all_profiles = [p["id"] for p in db.list_profiles()]
     target_profiles = [pid for pid in (profile_ids or all_profiles) if pid in all_profiles]
 
     # Build lookup indexes across target profiles in priority order
     by_exact_id: Dict[str, Tuple[str, str]] = {}
+    by_logo_asset: Dict[str, Tuple[str, str]] = {}
     by_callsign: Dict[str, Tuple[str, str]] = {}
     by_name: Dict[str, Tuple[str, str]] = {}
-    by_chno: Dict[str, Tuple[str, str]] = {}
+    by_chno: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = {}
 
     for pid in target_profiles:
         for ch in browse_xmltv_channels(pid):
@@ -393,6 +475,11 @@ def auto_match_m3u_channels(
             target = (pid, cid)
             by_exact_id.setdefault(cid.lower(), target)
             by_exact_id.setdefault(sid.lower(), target)
+
+            epg_asset = extract_logo_asset_id(ch.get("icon", ""))
+            if epg_asset:
+                by_logo_asset.setdefault(epg_asset, target)
+                by_exact_id.setdefault(epg_asset, target)
 
             for cs_tok in _callsign_variants(ch.get("call_sign", "")):
                 if len(cs_tok) >= 2:
@@ -412,9 +499,14 @@ def auto_match_m3u_channels(
                         if len(tok) >= 2:
                             by_name.setdefault(tok, target)
 
+            if ch.get("affiliate"):
+                for tok in _callsign_variants(ch["affiliate"]):
+                    if len(tok) >= 3:
+                        by_name.setdefault(tok, target)
+
             chno = _norm_chno(ch.get("channel_number", ""))
             if chno:
-                by_chno.setdefault(chno, target)
+                by_chno.setdefault(chno, []).append((pid, cid, ch))
 
     # Track per-source disabled groups so auto-match NEVER matches disabled groups
     disabled_groups_by_source: Dict[str, set[str]] = {}
@@ -458,28 +550,44 @@ def auto_match_m3u_channels(
 
         found: Optional[Tuple[str, str]] = None
 
-        # 1. Exact tvg-id match
-        tid = (ch.get("tvg_id") or "").strip().lower()
-        if tid:
-            found = by_exact_id.get(tid) or by_exact_id.get(tid.split(".")[0])
+        # 1. Exact tvg-id / Zap2it station ID match
+        tid_tokens, tid_chno = extract_tvg_id_parts(ch.get("tvg_id") or "")
+        for tok in tid_tokens:
+            if tok in by_exact_id:
+                found = by_exact_id[tok]
+                break
 
-        # 2. Normalized display name / tvg-name / tvg-id against EPG callsign or display name
+        # 2. Exact Gracenote/TMS logo asset ID match (e.g. s10101_h3_aa.png -> station 10101)
         if not found:
+            for logo_val in (ch.get("custom_logo"), ch.get("tvg_logo")):
+                asset_id = extract_logo_asset_id(logo_val or "")
+                if asset_id and asset_id in by_logo_asset:
+                    found = by_logo_asset[asset_id]
+                    break
+                if asset_id and asset_id in by_exact_id:
+                    found = by_exact_id[asset_id]
+                    break
+
+        # 3. Normalized custom_name / name / tvg_name / tvg_id / logo filename stem against EPG callsign or display name
+        if not found:
+            logo_hint = extract_logo_hint(ch.get("custom_logo") or ch.get("tvg_logo") or "")
+            if logo_hint.startswith("s") and logo_hint[1:].isdigit():
+                logo_hint = ""  # already checked as numeric asset ID above
             for candidate in (
                 ch.get("custom_name"),
                 ch.get("name"),
                 ch.get("tvg_name"),
                 ch.get("tvg_id"),
+                logo_hint,
             ):
                 if not candidate:
                     continue
-                # Try both full normalized token and without leading channel number
                 cands = [candidate]
                 no_num = re.sub(r"^\s*\d+(?:\.\d+)?\s+", "", candidate).strip()
                 if no_num and no_num != candidate:
                     cands.append(no_num)
-                # Also extract parenthesized callsign e.g. "CBS 2 (WCBS)" -> "WCBS"
-                for paren in re.findall(r"\(([^)]+)\)", candidate):
+                # Extract parenthesized/bracketed callsigns e.g. "CBS 2 (WCBS)" -> "WCBS"
+                for paren in re.findall(r"[\(\[]([^\)\]]+)[\)\]]", candidate):
                     cands.append(paren)
 
                 for c_str in cands:
@@ -497,11 +605,42 @@ def auto_match_m3u_channels(
                 if found:
                     break
 
-        # 3. Optional channel number match (e.g. OTA HDHomeRun -> OTA lineup)
+        # 4. Optional channel number match (custom_chno / tvg_chno / embedded Zap2it tvg-id chno)
+        #    When multiple profiles share a number, disambiguate using name/tvg_name/group/categories!
         if not found and match_by_number:
-            cno = _norm_chno(ch.get("custom_chno") or ch.get("tvg_chno") or "")
+            cno = _norm_chno(ch.get("custom_chno") or ch.get("tvg_chno") or tid_chno or "")
             if cno and cno in by_chno:
-                found = by_chno[cno]
+                cno_candidates = by_chno[cno]
+                if len(cno_candidates) == 1:
+                    found = (cno_candidates[0][0], cno_candidates[0][1])
+                else:
+                    ch_bag = set(
+                        re.findall(
+                            r"[a-z0-9]+",
+                            f"{ch.get('custom_name') or ''} {ch.get('name') or ''} {ch.get('tvg_name') or ''} {eff_group}".lower(),
+                        )
+                    )
+                    best_score = -1
+                    best_target = (cno_candidates[0][0], cno_candidates[0][1])
+                    for pid_c, cid_c, meta_c in cno_candidates:
+                        epg_bag = set(
+                            re.findall(
+                                r"[a-z0-9]+",
+                                " ".join(
+                                    [
+                                        meta_c.get("call_sign", ""),
+                                        meta_c.get("affiliate", ""),
+                                        *(meta_c.get("display_names") or []),
+                                        *(meta_c.get("sample_categories") or []),
+                                    ]
+                                ).lower(),
+                            )
+                        )
+                        overlap = len(ch_bag & epg_bag)
+                        if overlap > best_score:
+                            best_score = overlap
+                            best_target = (pid_c, cid_c)
+                    found = best_target
 
         if found:
             db.update_m3u_channel(

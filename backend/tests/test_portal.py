@@ -1656,6 +1656,121 @@ http://iptv.local/skip.ts
     assert restored_ai["api_key_preview"] == "AIza…9876"
 
 
+def test_full_field_rule_and_ai_epg_matching(client, monkeypatch):
+    """Verify both rule-based and AI matchers use tvg_name, tvg_id, logo assets, group, categories, and sample shows."""
+    assert client.post("/api/profiles", json={"id": "directv", "name": "DirecTV"}).status_code == 201
+    profile_paths("default")["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+    profile_paths("directv")["xmltv_file"].write_text(SAMPLE_XMLTV_SECOND, encoding="utf-8")
+
+    # Channels with unhelpful display names that MUST match via logo asset ID, Zap2it tvg-id, and logo filename!
+    m3u = """#EXTM3U
+#EXTINF:-1 tvg-logo="https://tmsimg.fancybits.co/assets/s10101_h3_aa.png" group-title="Locals",Generic Feed 1
+http://iptv.local/feed1.ts
+#EXTINF:-1 tvg-id="I206.30303.zap2it.com" group-title="Sports",Generic Feed 2
+http://iptv.local/feed2.ts
+#EXTINF:-1 tvg-logo="https://cdn.example/logos/kfmb_hd.png" group-title="Locals",Generic Feed 3
+http://iptv.local/feed3.ts
+#EXTINF:-1 tvg-name="San Diego Local News" tvg-id="news.sd.us" tvg-chno="5.1" tvg-logo="https://cdn.example/logos/sdnews.png" group-title="News",Unmatched Mystery Feed
+http://iptv.local/feed4.ts
+"""
+    r = client.post(
+        "/api/m3u/sources/paste",
+        json={"id": "rich-fields", "name": "Rich Fields IPTV", "content": m3u, "auto_match": False},
+    )
+    assert r.status_code == 201
+
+    # Rule-based auto-match (without number matching so Feed 4 stays unmatched for AI inspection)
+    am = client.post(
+        "/api/m3u/auto-match",
+        json={"source_id": "rich-fields", "profile_ids": ["default", "directv"], "match_by_number": False},
+    )
+    assert am.status_code == 200
+    assert am.json()["matched"] == 3
+
+    chs = client.get("/api/m3u/channels?source_id=rich-fields").json()["channels"]
+    f1 = next(c for c in chs if c["name"] == "Generic Feed 1")
+    f2 = next(c for c in chs if c["name"] == "Generic Feed 2")
+    f3 = next(c for c in chs if c["name"] == "Generic Feed 3")
+    f4 = next(c for c in chs if c["name"] == "Unmatched Mystery Feed")
+    assert (f1["epg_profile_id"], f1["epg_channel_id"]) == ("default", "10101.gracenote2epg")
+    assert (f2["epg_profile_id"], f2["epg_channel_id"]) == ("directv", "30303.gracenote2epg")
+    assert (f3["epg_profile_id"], f3["epg_channel_id"]) == ("default", "20202.gracenote2epg")
+    assert f4["epg_profile_id"] is None
+
+    # Verify AI prompt receives ALL playlist & EPG fields (tvg_name, logo_hint, source, sample_shows, categories, profile)
+    client.put(
+        "/api/m3u/ai-config",
+        json={"provider": "gemini", "api_key": "AIzaFieldTest1234", "model": "gemini-3.5-flash-lite"},
+    )
+    captured_prompt = {}
+
+    class FakeResp:
+        status_code = 200
+        text = "{}"
+
+        def __init__(self, payload: dict):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def fake_post(url, params=None, headers=None, json=None, timeout=None):
+        prompt_obj = __import__("json").loads(json["contents"][0]["parts"][0]["text"])
+        captured_prompt.update(prompt_obj)
+        return FakeResp(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": __import__("json").dumps(
+                                        {
+                                            "matches": [
+                                                {
+                                                    "channel_id": f4["id"],
+                                                    "epg_key": "default::10101.gracenote2epg",
+                                                    "confidence": 0.91,
+                                                    "reason": "tvg_name, chno 5.1, News category, Evening News",
+                                                }
+                                            ]
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr("app.ai_match_service.requests.post", fake_post)
+    ai_res = client.post(
+        "/api/m3u/ai-match",
+        json={"source_id": "rich-fields", "profile_ids": ["default", "directv"], "dry_run": True},
+    )
+    assert ai_res.status_code == 200
+    assert ai_res.json()["suggestions_count"] == 1
+
+    ch_sent = captured_prompt["channels"][0]
+    assert ch_sent["tvg_name"] == "San Diego Local News"
+    assert ch_sent["tvg_id"] == "news.sd.us"
+    assert ch_sent["chno"] == "5.1"
+    assert ch_sent["group"] == "News"
+    assert ch_sent["source"] == "Rich Fields IPTV"
+    assert ch_sent["logo_hint"] == "sdnews"
+
+    epg_kgtv = next(e for e in captured_prompt["epg_catalog"] if e["epg_key"] == "default::10101.gracenote2epg")
+    assert epg_kgtv["call_sign"] == "KGTV"
+    assert epg_kgtv["chno"] == "5.1"
+    assert epg_kgtv["station_id"] == "10101"
+    assert epg_kgtv["logo_hint"] == "s10101"
+    assert "News" in epg_kgtv["categories"]
+    assert "Evening News" in epg_kgtv["sample_shows"]
+    assert "profile" in epg_kgtv
+
+
+
 
 
 
