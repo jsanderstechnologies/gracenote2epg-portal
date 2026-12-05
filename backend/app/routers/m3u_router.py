@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
+import json
 import re
-from typing import Any, Dict, List, Optional
+import threading
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
@@ -508,6 +512,65 @@ async def run_ai_match(payload: AiMatchRunRequest):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"AI matching failed: {exc}") from exc
+
+
+@api_router.post("/ai-match/stream")
+async def stream_ai_match(payload: AiMatchRunRequest):
+    """Stream real-time AI matching action logs + final result as Server-Sent Events (SSE)."""
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[Optional[Tuple[str, Dict[str, Any]]]] = asyncio.Queue()
+
+    def _push(event_type: str, data: Dict[str, Any]) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, (event_type, data))
+
+    def _log_cb(level: str, message: str) -> None:
+        _push(
+            "log",
+            {
+                "ts": datetime.now().strftime("%H:%M:%S"),
+                "level": level,
+                "message": message,
+            },
+        )
+
+    def _worker() -> None:
+        try:
+            res = ai_match_m3u_channels(
+                source_id=payload.source_id or None,
+                profile_ids=payload.profile_ids,
+                groups=payload.groups,
+                overwrite_existing=payload.overwrite_existing,
+                dry_run=payload.dry_run,
+                min_confidence=payload.min_confidence,
+                max_channels=payload.max_channels,
+                log_cb=_log_cb,
+            )
+            _push("result", {**res, "summary": get_combined_summary()})
+        except AiMatchError as exc:
+            _push("error", {"detail": str(exc)})
+        except Exception as exc:
+            _push("error", {"detail": f"AI matching failed: {exc}"})
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    threading.Thread(target=_worker, daemon=True, name="ai-match-stream").start()
+
+    async def event_gen():
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            ev_type, data = item
+            yield f"event: {ev_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @api_router.post("/ai-match/apply")

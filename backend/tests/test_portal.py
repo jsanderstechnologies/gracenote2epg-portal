@@ -1617,7 +1617,26 @@ http://iptv.local/skip.ts
     assert pdata["processed"] == 2
     assert pdata["suggestions_count"] == 2
     assert pdata["applied_count"] == 0
+    assert len(pdata.get("logs", [])) >= 4
+    assert any("Batch 1/1" in entry["message"] for entry in pdata["logs"])
     assert client.get("/api/m3u/summary").json()["summary"]["mapped_channels_count"] == 0
+
+    # 2b. Streaming AI match endpoint emits live SSE log events + final result event
+    stream_res = client.post(
+        "/api/m3u/ai-match/stream",
+        json={"source_id": "ai-src", "profile_ids": ["default"], "dry_run": True},
+    )
+    assert stream_res.status_code == 200
+    assert "text/event-stream" in stream_res.headers.get("content-type", "")
+    sse_text = stream_res.text
+    assert "event: log" in sse_text
+    assert "event: result" in sse_text
+    result_blocks = [b for b in sse_text.split("\n\n") if b.startswith("event: result")]
+    assert len(result_blocks) == 1
+    result_data_line = next(line for line in result_blocks[0].splitlines() if line.startswith("data:"))
+    stream_payload = json.loads(result_data_line[5:].strip())
+    assert stream_payload["suggestions_count"] == 2
+    assert len(stream_payload["logs"]) >= 4
 
     # 3. Apply reviewed suggestions -> updates DB and combined /playlist.m3u
     app_res = client.post(

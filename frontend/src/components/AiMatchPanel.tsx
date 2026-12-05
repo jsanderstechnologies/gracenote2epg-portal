@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Sparkles,
   Settings2,
@@ -11,10 +11,13 @@ import {
   ArrowRight,
   Save,
   RefreshCw,
+  Terminal,
+  Trash2,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   AiMatchConfig,
+  AiMatchLogEntry,
   AiMatchSuggestion,
   EpgCatalogProfile,
   M3uGroupItem,
@@ -72,6 +75,8 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
 
   const [suggestions, setSuggestions] = useState<AiMatchSuggestion[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [activityLogs, setActivityLogs] = useState<AiMatchLogEntry[]>([]);
+  const logBoxRef = useRef<HTMLDivElement | null>(null);
   const [lastRunMeta, setLastRunMeta] = useState<{
     processed: number;
     totalEligible: number;
@@ -79,6 +84,24 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
     provider: string;
     model: string;
   } | null>(null);
+
+  const appendLog = (level: AiMatchLogEntry['level'], message: string, ts?: string) => {
+    const stamp =
+      ts ||
+      new Date().toLocaleTimeString([], {
+        hour12: false,
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+    setActivityLogs((prev) => [...prev.slice(-199), { ts: stamp, level, message }]);
+  };
+
+  useEffect(() => {
+    if (logBoxRef.current) {
+      logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+    }
+  }, [activityLogs]);
 
   useEffect(() => {
     api
@@ -115,6 +138,7 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
 
   const handleLoadModels = async () => {
     setLoadingModels(true);
+    appendLog('info', `Querying ${provider} for available models…`);
     try {
       const res = await api.listAiModels({
         provider,
@@ -123,15 +147,19 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
       });
       setAvailableModels(res.models);
       if (res.models.length === 0) {
+        appendLog('warn', `No compatible chat models returned by ${provider}`);
         notify('info', `No compatible chat models returned by ${provider}`);
       } else {
+        appendLog('success', `Loaded ${res.models.length} model(s) from ${provider}`);
         notify('success', `Loaded ${res.models.length} available ${provider} model(s)`);
         if (!res.models.some((m) => m.id === model)) {
           setModel(res.models[0].id);
         }
       }
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to load available models');
+      const msg = err instanceof Error ? err.message : 'Failed to load available models';
+      appendLog('error', msg);
+      notify('error', msg);
     } finally {
       setLoadingModels(false);
     }
@@ -151,9 +179,12 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
       });
       setConfig(saved);
       setApiKey('');
+      appendLog('info', `Saved AI settings: ${saved.provider} · ${saved.model} (min ${Math.round(saved.min_confidence * 100)}%)`);
       notify('success', `Saved AI matching settings (${saved.provider} · ${saved.model})`);
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to save AI settings');
+      const msg = err instanceof Error ? err.message : 'Failed to save AI settings';
+      appendLog('error', msg);
+      notify('error', msg);
     } finally {
       setSavingCfg(false);
     }
@@ -161,6 +192,7 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
 
   const handleTestAi = async () => {
     setTesting(true);
+    appendLog('info', `Testing ${provider} (${model.trim() || DEFAULT_MODELS[provider]}) connectivity…`);
     try {
       const res = await api.testAiMatchConfig({
         provider,
@@ -168,9 +200,12 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
         base_url: baseUrl.trim(),
         model: model.trim() || DEFAULT_MODELS[provider],
       });
+      appendLog('success', res.message || 'AI provider connected');
       notify('success', res.message || 'AI provider connected');
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'AI connection test failed');
+      const msg = err instanceof Error ? err.message : 'AI connection test failed';
+      appendLog('error', msg);
+      notify('error', msg);
     } finally {
       setTesting(false);
     }
@@ -201,15 +236,18 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
 
     setRunning(true);
     try {
-      const res = await api.runAiMatch({
-        source_id: sourceFilter || null,
-        profile_ids: profilesToUse,
-        groups: targetGroup ? [targetGroup] : undefined,
-        overwrite_existing: overwriteExisting,
-        dry_run: dryRun,
-        min_confidence: minConfidence,
-        max_channels: 100,
-      });
+      const res = await api.runAiMatchStream(
+        {
+          source_id: sourceFilter || null,
+          profile_ids: profilesToUse,
+          groups: targetGroup ? [targetGroup] : undefined,
+          overwrite_existing: overwriteExisting,
+          dry_run: dryRun,
+          min_confidence: minConfidence,
+          max_channels: 100,
+        },
+        (entry) => appendLog(entry.level, entry.message, entry.ts)
+      );
 
       setLastRunMeta({
         processed: res.processed,
@@ -247,7 +285,9 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
         await onApplied();
       }
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'AI matching failed');
+      const msg = err instanceof Error ? err.message : 'AI matching failed';
+      appendLog('error', msg);
+      notify('error', msg);
     } finally {
       setRunning(false);
     }
@@ -257,6 +297,7 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
     const chosen = suggestions.filter((s) => selectedIds.has(s.channel_id));
     if (chosen.length === 0) return;
     setApplying(true);
+    appendLog('info', `Applying ${chosen.length} selected AI match(es)…`);
     try {
       const res = await api.applyAiMatches(
         chosen.map((s) => ({
@@ -265,12 +306,15 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
           epg_channel_id: s.epg_channel_id,
         }))
       );
+      appendLog('success', `Applied ${res.applied} AI EPG match(es) to playlist`);
       notify('success', `Applied ${res.applied} AI EPG match(es)`);
       setSuggestions((prev) => prev.filter((s) => !selectedIds.has(s.channel_id)));
       setSelectedIds(new Set());
       await onApplied();
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to apply AI matches');
+      const msg = err instanceof Error ? err.message : 'Failed to apply AI matches';
+      appendLog('error', msg);
+      notify('error', msg);
     } finally {
       setApplying(false);
     }
@@ -594,6 +638,54 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Compact Live AI Activity Log */}
+      {(activityLogs.length > 0 || running || testing || loadingModels) && (
+        <div className="rounded-xl border border-slate-800 bg-slate-950/90 overflow-hidden">
+          <div className="px-3 py-1.5 border-b border-slate-800/80 flex items-center justify-between text-[11px]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-slate-300">
+              <Terminal className="w-3.5 h-3.5 text-fuchsia-400" />
+              AI Activity Log
+              {(running || testing || loadingModels) && (
+                <span className="inline-flex items-center gap-1 text-fuchsia-300 ml-1">
+                  <Loader2 className="w-3 h-3 animate-spin" /> working…
+                </span>
+              )}
+            </span>
+            {activityLogs.length > 0 && !running && (
+              <button
+                type="button"
+                onClick={() => setActivityLogs([])}
+                className="inline-flex items-center gap-1 text-slate-500 hover:text-slate-300 cursor-pointer"
+                title="Clear activity log"
+              >
+                <Trash2 className="w-3 h-3" /> Clear
+              </button>
+            )}
+          </div>
+          <div
+            ref={logBoxRef}
+            className="max-h-40 overflow-y-auto px-3 py-2 space-y-1 font-mono text-[11px] leading-relaxed"
+          >
+            {activityLogs.map((entry, i) => {
+              const color =
+                entry.level === 'success'
+                  ? 'text-emerald-300'
+                  : entry.level === 'warn'
+                  ? 'text-amber-300'
+                  : entry.level === 'error'
+                  ? 'text-rose-300'
+                  : 'text-slate-300';
+              return (
+                <div key={`${entry.ts}-${i}`} className="flex items-start gap-2">
+                  <span className="text-slate-600 shrink-0">{entry.ts}</span>
+                  <span className={`${color} break-words`}>{entry.message}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Preview / Review Table */}
       {suggestions.length > 0 && (

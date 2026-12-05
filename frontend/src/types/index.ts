@@ -381,6 +381,12 @@ export interface AiMatchSuggestion {
   applied: boolean;
 }
 
+export interface AiMatchLogEntry {
+  ts: string;
+  level: 'info' | 'success' | 'warn' | 'error';
+  message: string;
+}
+
 export interface AiMatchRunResponse {
   provider: string;
   model: string;
@@ -392,6 +398,7 @@ export interface AiMatchRunResponse {
   suggestions_count: number;
   applied_count: number;
   warning?: string;
+  logs?: AiMatchLogEntry[];
   suggestions: AiMatchSuggestion[];
   summary: M3uCombinedSummary;
 }

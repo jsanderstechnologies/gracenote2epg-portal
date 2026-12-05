@@ -1,5 +1,6 @@
 import type {
   AiMatchConfig,
+  AiMatchLogEntry,
   AiMatchRunResponse,
   AuthStatus,
   BackupItem,
@@ -521,6 +522,83 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  runAiMatchStream: async (
+    payload: {
+      source_id?: string | null;
+      profile_ids?: string[];
+      groups?: string[];
+      overwrite_existing?: boolean;
+      dry_run?: boolean;
+      min_confidence?: number;
+      max_channels?: number;
+    },
+    onLog: (entry: AiMatchLogEntry) => void
+  ): Promise<AiMatchRunResponse> => {
+    const res = await fetch('/api/m3u/ai-match/stream', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new ApiError(res.status, body?.detail || `AI match failed (${res.status})`);
+    }
+    if (!res.body) {
+      throw new ApiError(500, 'Streaming not supported by browser');
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalResult: AiMatchRunResponse | null = null;
+    let streamError = '';
+
+    const processChunk = (block: string) => {
+      let evType = 'message';
+      const dataLines: string[] = [];
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (rawLine.startsWith('event:')) {
+          evType = rawLine.slice(6).trim();
+        } else if (rawLine.startsWith('data:')) {
+          dataLines.push(rawLine.slice(5).trim());
+        }
+      }
+      if (dataLines.length === 0) return;
+      const rawData = dataLines.join('\n');
+      try {
+        const parsed = JSON.parse(rawData);
+        if (evType === 'log') {
+          onLog(parsed as AiMatchLogEntry);
+        } else if (evType === 'result') {
+          finalResult = parsed as AiMatchRunResponse;
+        } else if (evType === 'error') {
+          streamError = parsed?.detail || 'AI matching failed';
+        }
+      } catch {
+        // ignore malformed SSE chunk
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() || '';
+      for (const part of parts) {
+        if (part.trim()) processChunk(part);
+      }
+    }
+    if (buffer.trim()) processChunk(buffer);
+
+    if (streamError) {
+      throw new ApiError(400, streamError);
+    }
+    if (!finalResult) {
+      throw new ApiError(500, 'AI match stream ended without a result');
+    }
+    return finalResult;
+  },
   applyAiMatches: (
     matches: Array<{ channel_id: number; epg_profile_id: string; epg_channel_id: string }>
   ) =>

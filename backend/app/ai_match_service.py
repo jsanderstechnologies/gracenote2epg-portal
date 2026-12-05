@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
@@ -183,6 +185,8 @@ def _post_with_retry(
     json_payload: Dict[str, Any],
     timeout: int = 60,
     max_attempts: int = 4,
+    log_cb: Optional[Callable[[str, str], None]] = None,
+    label: str = "AI",
 ) -> requests.Response:
     """POST with exponential backoff on transient 429/5xx spikes."""
     last_resp: Optional[requests.Response] = None
@@ -200,11 +204,23 @@ def _post_with_retry(
             if resp.status_code not in RETRYABLE_HTTP_STATUSES:
                 return resp
             if attempt < max_attempts - 1:
-                time.sleep(_retry_sleep_seconds(resp, attempt))
+                delay = _retry_sleep_seconds(resp, attempt)
+                if log_cb:
+                    log_cb(
+                        "warn",
+                        f"{label}: HTTP {resp.status_code} (temporary spike) — retrying in {delay:.1f}s (attempt {attempt + 2}/{max_attempts})…",
+                    )
+                time.sleep(delay)
         except requests.RequestException as exc:
             last_exc = exc
             if attempt < max_attempts - 1:
-                time.sleep(min(1.5 * (2**attempt), 6.0))
+                delay = min(1.5 * (2**attempt), 6.0)
+                if log_cb:
+                    log_cb(
+                        "warn",
+                        f"{label}: network error ({exc}) — retrying in {delay:.1f}s…",
+                    )
+                time.sleep(delay)
     if last_resp is not None:
         return last_resp
     raise AiMatchError(f"AI network request failed after {max_attempts} attempts: {last_exc}")
@@ -215,6 +231,7 @@ def _call_llm_json(
     system_prompt: str,
     user_prompt: str,
     timeout: int = 60,
+    log_cb: Optional[Callable[[str, str], None]] = None,
 ) -> Dict[str, Any]:
     """Call Gemini, OpenAI, or an OpenAI-compatible endpoint with automatic 503/429 retry."""
     provider = cfg.get("provider", "gemini")
@@ -246,6 +263,8 @@ def _call_llm_json(
             json_payload=payload,
             timeout=timeout,
             max_attempts=4,
+            log_cb=log_cb,
+            label=f"Gemini ({model})",
         )
         # If deprecated (404) or persistently overloaded (503), try suggested / sibling flash models
         if resp.status_code in (404, 503):
@@ -258,6 +277,8 @@ def _call_llm_json(
                 if fm != model and fm not in fallbacks:
                     fallbacks.append(fm)
             for fb_model in fallbacks:
+                if log_cb:
+                    log_cb("warn", f"Gemini ({model}) returned HTTP {resp.status_code} — trying fallback model {fb_model}…")
                 url2 = (
                     f"https://generativelanguage.googleapis.com/v1beta/models/"
                     f"{fb_model}:generateContent"
@@ -268,8 +289,12 @@ def _call_llm_json(
                     json_payload=payload,
                     timeout=timeout,
                     max_attempts=2,
+                    log_cb=log_cb,
+                    label=f"Gemini ({fb_model})",
                 )
                 if resp2.status_code < 400:
+                    if log_cb:
+                        log_cb("info", f"Fallback model {fb_model} succeeded")
                     resp = resp2
                     break
                 # Keep original 503 error if fallback was simply 404 (not available to this key)
@@ -327,9 +352,13 @@ def _call_llm_json(
         json_payload=payload,
         timeout=timeout,
         max_attempts=4,
+        log_cb=log_cb,
+        label=f"{provider} ({model})",
     )
     # Some local OpenAI-compatible servers reject response_format; retry once without it
     if resp.status_code == 400 and provider == "openai_compatible":
+        if log_cb:
+            log_cb("warn", f"{model}: retrying without strict json_object response_format…")
         payload.pop("response_format", None)
         resp = _post_with_retry(
             endpoint,
@@ -337,6 +366,8 @@ def _call_llm_json(
             json_payload=payload,
             timeout=timeout,
             max_attempts=2,
+            log_cb=log_cb,
+            label=f"{provider} ({model})",
         )
 
     if resp.status_code >= 400:
@@ -753,8 +784,24 @@ def ai_match_m3u_channels(
     dry_run: bool = True,
     min_confidence: Optional[float] = None,
     max_channels: int = 100,
+    log_cb: Optional[Callable[[str, str], None]] = None,
 ) -> Dict[str, Any]:
     """Use configured AI provider to match unmatched enabled channels in enabled groups to EPG."""
+    logs: List[Dict[str, str]] = []
+
+    def _emit(level: str, message: str) -> None:
+        entry = {
+            "ts": datetime.now().strftime("%H:%M:%S"),
+            "level": level,
+            "message": message,
+        }
+        logs.append(entry)
+        if log_cb:
+            try:
+                log_cb(level, message)
+            except Exception:
+                pass
+
     db = get_db()
     cfg = db.get_ai_match_config(include_secret=True)
     threshold = (
@@ -765,14 +812,27 @@ def ai_match_m3u_channels(
     batch_size = int(cfg.get("batch_size") or 20)
     max_channels = max(1, min(int(max_channels or 100), 300))
 
+    mode_label = "Preview" if dry_run else "Match & Apply"
+    _emit(
+        "info",
+        f"Starting AI {mode_label} with {cfg['provider']} ({cfg['model']}) · min confidence {int(round(threshold * 100))}%",
+    )
+
     all_profiles = [p["id"] for p in db.list_profiles()]
     target_profiles = [pid for pid in (profile_ids or all_profiles) if pid in all_profiles]
     epg_entries = _build_epg_entries(target_profiles)
     if not epg_entries:
+        _emit("error", "Selected EPG profile(s) have no channels yet. Run an EPG grab first.")
         raise AiMatchError(
             "Selected EPG profile(s) have no channels yet. Run an EPG grab first."
         )
     epg_by_key = {e["epg_key"]: e for e in epg_entries}
+    use_shared_catalog = len(epg_entries) <= 80
+    _emit(
+        "info",
+        f"Loaded {len(epg_entries)} EPG channel(s) from {len(target_profiles)} profile(s) "
+        f"({'full shared catalog' if use_shared_catalog else 'per-channel top-12 candidate shortlisting'})",
+    )
 
     # Build per-source disabled groups map (strictly respect enabled groups!)
     disabled_groups_by_source: Dict[str, set[str]] = {}
@@ -791,6 +851,7 @@ def ai_match_m3u_channels(
 
     eligible: List[Dict[str, Any]] = []
     already_mapped = 0
+    eligible_groups: set[str] = set()
     for ch in raw_channels:
         eff_group = (
             (ch.get("custom_group") or "").strip()
@@ -805,12 +866,21 @@ def ai_match_m3u_channels(
             already_mapped += 1
             continue
         eligible.append(ch)
+        eligible_groups.add(eff_group)
 
     total_eligible = len(eligible)
     truncated = total_eligible > max_channels
     to_process = eligible[:max_channels]
 
+    _emit(
+        "info",
+        f"Found {total_eligible} channel(s) to match across {len(eligible_groups)} enabled group(s) "
+        f"(skipped {already_mapped} already mapped)"
+        + (f"; processing first {len(to_process)}" if truncated else ""),
+    )
+
     if not to_process:
+        _emit("info", "Nothing to match — all enabled channels in scope are already mapped.")
         return {
             "provider": cfg["provider"],
             "model": cfg["model"],
@@ -821,10 +891,11 @@ def ai_match_m3u_channels(
             "truncated": False,
             "suggestions_count": 0,
             "applied_count": 0,
+            "warning": "",
+            "logs": logs,
             "suggestions": [],
         }
 
-    use_shared_catalog = len(epg_entries) <= 80
     shared_catalog_compact = (
         [e["llm_candidate"] for e in epg_entries]
         if use_shared_catalog
@@ -836,11 +907,13 @@ def ai_match_m3u_channels(
     seen_channel_ids: set[int] = set()
     batch_warning = ""
     processed_count = 0
+    total_batches = max(1, math.ceil(len(to_process) / batch_size))
 
-    for start in range(0, len(to_process), batch_size):
+    for batch_idx, start in enumerate(range(0, len(to_process), batch_size), start=1):
         batch = to_process[start : start + batch_size]
         batch_payload: List[Dict[str, Any]] = []
         allowed_keys_for_ch: Dict[int, set[str]] = {}
+        no_cand_count = 0
 
         for ch in batch:
             eff_group = (
@@ -877,6 +950,7 @@ def ai_match_m3u_channels(
             if not use_shared_catalog:
                 cands = _shortlist_candidates(ch, epg_entries, limit=12)
                 if not cands:
+                    no_cand_count += 1
                     continue
                 item["candidates"] = [c["llm_candidate"] for c in cands]
                 allowed_keys_for_ch[ch["id"]] = {c["epg_key"] for c in cands}
@@ -885,8 +959,18 @@ def ai_match_m3u_channels(
             batch_payload.append(item)
 
         if not batch_payload:
+            _emit(
+                "info",
+                f"Batch {batch_idx}/{total_batches}: skipped {len(batch)} channel(s) (no plausible EPG candidates found)",
+            )
             processed_count += len(batch)
             continue
+
+        skip_note = f" ({no_cand_count} had no EPG candidates)" if no_cand_count else ""
+        _emit(
+            "info",
+            f"Batch {batch_idx}/{total_batches}: sending {len(batch_payload)} channel(s) to {cfg['model']}…{skip_note}",
+        )
 
         prompt_obj: Dict[str, Any] = {"channels": batch_payload}
         if use_shared_catalog:
@@ -897,20 +981,28 @@ def ai_match_m3u_channels(
                 cfg,
                 system_prompt=SYSTEM_PROMPT,
                 user_prompt=json.dumps(prompt_obj, ensure_ascii=False),
+                log_cb=_emit,
             )
         except AiMatchError as exc:
+            _emit("error", f"Batch {batch_idx}/{total_batches} failed: {exc}")
             # If earlier batches already produced suggestions, preserve them and surface a warning!
             if suggestions:
                 batch_warning = (
                     f"Stopped early after {processed_count}/{len(to_process)} channels: {exc}"
                 )
+                _emit("warn", f"Preserved {len(suggestions)} match(es) from earlier batches.")
                 break
             raise
         processed_count += len(batch)
 
         raw_matches = llm_resp.get("matches")
         if not isinstance(raw_matches, list):
+            _emit("warn", f"Batch {batch_idx}/{total_batches}: AI returned no matches list")
             continue
+
+        batch_accepted = 0
+        batch_low_conf = 0
+        batch_invalid = 0
 
         for m in raw_matches:
             if not isinstance(m, dict):
@@ -924,10 +1016,13 @@ def ai_match_m3u_channels(
                 continue
             epg_key = str(m.get("epg_key") or "").strip()
             if not epg_key or epg_key not in epg_by_key:
+                batch_invalid += 1
                 continue
             if cid in allowed_keys_for_ch and epg_key not in allowed_keys_for_ch[cid]:
+                batch_invalid += 1
                 continue
             if conf < threshold:
+                batch_low_conf += 1
                 continue
 
             epg_meta = epg_by_key[epg_key]
@@ -938,6 +1033,7 @@ def ai_match_m3u_channels(
                 or "Uncategorized"
             )
             seen_channel_ids.add(cid)
+            ch_name = (ch_row.get("custom_name") or ch_row.get("name") or "").strip()
 
             applied = False
             if not dry_run:
@@ -950,10 +1046,17 @@ def ai_match_m3u_channels(
                 )
                 applied = True
 
+            batch_accepted += 1
+            pct = int(round(conf * 100))
+            _emit(
+                "success",
+                f"✓ {ch_name} → [{epg_meta['profile_id']}] {epg_meta['display']} ({pct}%)",
+            )
+
             suggestions.append(
                 {
                     "channel_id": cid,
-                    "channel_name": (ch_row.get("custom_name") or ch_row.get("name") or "").strip(),
+                    "channel_name": ch_name,
                     "channel_group": eff_group,
                     "source_name": ch_row.get("source_name") or ch_row.get("source_id") or "",
                     "epg_profile_id": epg_meta["profile_id"],
@@ -966,8 +1069,28 @@ def ai_match_m3u_channels(
                 }
             )
 
+        extra_bits = []
+        if batch_low_conf:
+            extra_bits.append(f"{batch_low_conf} below threshold")
+        if batch_invalid:
+            extra_bits.append(f"{batch_invalid} invalid key filtered")
+        extra_str = f" ({', '.join(extra_bits)})" if extra_bits else ""
+        _emit(
+            "info",
+            f"Batch {batch_idx}/{total_batches} complete: {batch_accepted} accepted{extra_str}",
+        )
+
     suggestions.sort(key=lambda s: (-s["confidence"], s["channel_name"].lower()))
     applied_count = sum(1 for s in suggestions if s["applied"])
+
+    _emit(
+        "success" if suggestions else "info",
+        (
+            f"Finished: applied {applied_count} match(es) from {processed_count} channel(s)."
+            if not dry_run
+            else f"Finished: {len(suggestions)} match suggestion(s) ready to review from {processed_count} channel(s)."
+        ),
+    )
 
     return {
         "provider": cfg["provider"],
@@ -980,6 +1103,7 @@ def ai_match_m3u_channels(
         "suggestions_count": len(suggestions),
         "applied_count": applied_count,
         "warning": batch_warning,
+        "logs": logs,
         "suggestions": suggestions,
     }
 
