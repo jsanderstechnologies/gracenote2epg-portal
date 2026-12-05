@@ -378,6 +378,136 @@ def test_ai_connection(override_config: Optional[Dict[str, Any]] = None) -> Dict
     }
 
 
+def list_available_ai_models(override_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Query the configured Gemini, OpenAI, or Ollama/OpenAI-compatible endpoint for available chat models."""
+    db = get_db()
+    cfg = db.get_ai_match_config(include_secret=True)
+    if override_config:
+        merged = dict(cfg)
+        for k in ("provider", "base_url", "model"):
+            if override_config.get(k) is not None:
+                merged[k] = str(override_config[k]).strip()
+        if override_config.get("api_key"):
+            merged["api_key"] = str(override_config["api_key"]).strip()
+        cfg = merged
+
+    provider = cfg.get("provider", "gemini")
+    api_key = (cfg.get("api_key") or "").strip()
+    base_url = (cfg.get("base_url") or "").strip().rstrip("/")
+    models: List[Dict[str, str]] = []
+
+    if provider == "gemini":
+        if not api_key:
+            raise AiMatchError("Enter your Gemini API key first to load available models.")
+        resp = requests.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            params={"key": api_key, "pageSize": 100},
+            timeout=20,
+        )
+        if resp.status_code >= 400:
+            detail = resp.text[:240].replace("\n", " ")
+            raise AiMatchError(f"Gemini models list error (HTTP {resp.status_code}): {detail}")
+        raw_models = (resp.json() or {}).get("models") or []
+        skip_terms = ("embedding", "imagen", "veo", "aqa", "tts", "audio", "robotics", "computer-use")
+        for m in raw_models:
+            if not isinstance(m, dict):
+                continue
+            methods = m.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            mid = str(m.get("name") or "").removeprefix("models/").strip()
+            if not mid or any(t in mid.lower() for t in skip_terms):
+                continue
+            disp = str(m.get("displayName") or mid).strip()
+            models.append({"id": mid, "display_name": disp})
+
+        def _gemini_sort(item: Dict[str, str]):
+            low = item["id"].lower()
+            is_flash = 0 if "flash" in low else (1 if "pro" in low else 2)
+            return (is_flash, low)
+
+        models.sort(key=_gemini_sort)
+        return {"provider": provider, "models": models}
+
+    if provider == "openai":
+        if not api_key:
+            raise AiMatchError("Enter your OpenAI API key first to load available models.")
+        resp = requests.get(
+            "https://api.openai.com/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=20,
+        )
+        if resp.status_code >= 400:
+            detail = resp.text[:240].replace("\n", " ")
+            raise AiMatchError(f"OpenAI models list error (HTTP {resp.status_code}): {detail}")
+        raw_models = (resp.json() or {}).get("data") or []
+        allow_prefixes = ("gpt-", "o1", "o3", "o4", "chatgpt-")
+        skip_terms = ("realtime", "audio", "transcribe", "tts", "image", "embedding", "whisper", "dall-e", "moderation", "search", "instruct")
+        for m in raw_models:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or "").strip()
+            low = mid.lower()
+            if not mid or not low.startswith(allow_prefixes) or any(t in low for t in skip_terms):
+                continue
+            models.append({"id": mid, "display_name": mid})
+        models.sort(key=lambda item: item["id"].lower())
+        return {"provider": provider, "models": models}
+
+    # OpenAI-compatible / Local Ollama
+    if not base_url:
+        raise AiMatchError("Enter a Base URL (e.g. http://192.168.1.10:11434/v1) first to load models.")
+
+    headers: Dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    if base_url.endswith("/chat/completions"):
+        models_url = base_url[: -len("/chat/completions")] + "/models"
+    elif base_url.endswith("/v1"):
+        models_url = f"{base_url}/models"
+    else:
+        models_url = f"{base_url}/v1/models"
+
+    err_msg = ""
+    try:
+        resp = requests.get(models_url, headers=headers, timeout=15)
+        if resp.status_code < 400:
+            data = resp.json() or {}
+            for m in data.get("data") or []:
+                if isinstance(m, dict) and m.get("id"):
+                    mid = str(m["id"]).strip()
+                    models.append({"id": mid, "display_name": mid})
+        else:
+            err_msg = f"HTTP {resp.status_code}"
+    except Exception as exc:
+        err_msg = str(exc)
+
+    # Fallback to Ollama native /api/tags endpoint if /v1/models returned nothing
+    if not models:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(base_url)
+        ollama_tags = f"{parsed.scheme}://{parsed.netloc}/api/tags"
+        try:
+            resp2 = requests.get(ollama_tags, headers=headers, timeout=15)
+            if resp2.status_code < 400:
+                for m in (resp2.json() or {}).get("models") or []:
+                    if isinstance(m, dict) and m.get("name"):
+                        mid = str(m["name"]).strip()
+                        models.append({"id": mid, "display_name": mid})
+        except Exception as exc:
+            if not err_msg:
+                err_msg = str(exc)
+
+    if not models:
+        raise AiMatchError(
+            f"No models returned from {models_url}" + (f" ({err_msg})" if err_msg else "")
+        )
+    models.sort(key=lambda item: item["id"].lower())
+    return {"provider": provider, "models": models}
+
+
 def _build_epg_entries(profile_ids: List[str]) -> List[Dict[str, Any]]:
     db = get_db()
     entries: List[Dict[str, Any]] = []

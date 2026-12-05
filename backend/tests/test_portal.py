@@ -1770,6 +1770,94 @@ http://iptv.local/feed4.ts
     assert "profile" in epg_kgtv
 
 
+def test_ai_list_available_models(client, monkeypatch):
+    """Verify POST /api/m3u/ai-config/models across Gemini, OpenAI, and Ollama /api/tags fallback."""
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self.text = json.dumps(payload)
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if "generativelanguage.googleapis.com" in url:
+            assert (params or {}).get("key") == "AIzaModelKey"
+            return FakeResp(
+                200,
+                {
+                    "models": [
+                        {
+                            "name": "models/gemini-3.5-flash-lite",
+                            "displayName": "Gemini 3.5 Flash-Lite",
+                            "supportedGenerationMethods": ["generateContent"],
+                        },
+                        {
+                            "name": "models/gemini-2.5-pro",
+                            "displayName": "Gemini 2.5 Pro",
+                            "supportedGenerationMethods": ["generateContent"],
+                        },
+                        {
+                            "name": "models/text-embedding-004",
+                            "displayName": "Text Embedding",
+                            "supportedGenerationMethods": ["embedContent"],
+                        },
+                    ]
+                },
+            )
+        if "api.openai.com" in url:
+            return FakeResp(
+                200,
+                {
+                    "data": [
+                        {"id": "gpt-4o-mini"},
+                        {"id": "gpt-4.1"},
+                        {"id": "text-embedding-3-small"},
+                        {"id": "whisper-1"},
+                    ]
+                },
+            )
+        if url.endswith("/v1/models"):
+            return FakeResp(404, {})
+        if url.endswith("/api/tags"):
+            return FakeResp(200, {"models": [{"name": "llama3.2:latest"}, {"name": "qwen2.5:7b"}]})
+        return FakeResp(404, {})
+
+    monkeypatch.setattr("app.ai_match_service.requests.get", fake_get)
+
+    # 1. Gemini filters to generateContent models and strips models/
+    g_res = client.post(
+        "/api/m3u/ai-config/models",
+        json={"provider": "gemini", "api_key": "AIzaModelKey"},
+    )
+    assert g_res.status_code == 200
+    g_ids = [m["id"] for m in g_res.json()["models"]]
+    assert g_ids == ["gemini-3.5-flash-lite", "gemini-2.5-pro"]
+
+    # 2. OpenAI filters to chat models
+    o_res = client.post(
+        "/api/m3u/ai-config/models",
+        json={"provider": "openai", "api_key": "sk-test"},
+    )
+    assert o_res.status_code == 200
+    o_ids = [m["id"] for m in o_res.json()["models"]]
+    assert "gpt-4o-mini" in o_ids
+    assert "gpt-4.1" in o_ids
+    assert "whisper-1" not in o_ids
+
+    # 3. Ollama falls back to /api/tags
+    l_res = client.post(
+        "/api/m3u/ai-config/models",
+        json={"provider": "openai_compatible", "base_url": "http://192.168.1.10:11434/v1"},
+    )
+    assert l_res.status_code == 200
+    l_ids = [m["id"] for m in l_res.json()["models"]]
+    assert l_ids == ["llama3.2:latest", "qwen2.5:7b"]
+
+
+
 
 
 

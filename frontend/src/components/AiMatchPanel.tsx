@@ -10,6 +10,7 @@ import {
   ChevronUp,
   ArrowRight,
   Save,
+  RefreshCw,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
@@ -63,6 +64,8 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
   const [targetGroup, setTargetGroup] = useState('');
   const [overwriteExisting, setOverwriteExisting] = useState(false);
   const [savingCfg, setSavingCfg] = useState(false);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [availableModels, setAvailableModels] = useState<Array<{ id: string; display_name: string }>>([]);
   const [testing, setTesting] = useState(false);
   const [running, setRunning] = useState(false);
   const [applying, setApplying] = useState(false);
@@ -101,11 +104,36 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
 
   const handleProviderChange = (nextProv: AiMatchConfig['provider']) => {
     setProvider(nextProv);
+    setAvailableModels([]);
     if (
       !model ||
       Object.values(DEFAULT_MODELS).includes(model)
     ) {
       setModel(DEFAULT_MODELS[nextProv]);
+    }
+  };
+
+  const handleLoadModels = async () => {
+    setLoadingModels(true);
+    try {
+      const res = await api.listAiModels({
+        provider,
+        api_key: apiKey.trim() || undefined,
+        base_url: baseUrl.trim(),
+      });
+      setAvailableModels(res.models);
+      if (res.models.length === 0) {
+        notify('info', `No compatible chat models returned by ${provider}`);
+      } else {
+        notify('success', `Loaded ${res.models.length} available ${provider} model(s)`);
+        if (!res.models.some((m) => m.id === model)) {
+          setModel(res.models[0].id);
+        }
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to load available models');
+    } finally {
+      setLoadingModels(false);
     }
   };
 
@@ -300,13 +328,59 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
               </select>
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400 mb-1">Model</label>
-              <input
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                placeholder={DEFAULT_MODELS[provider]}
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-white focus:border-fuchsia-500 focus:outline-none"
-              />
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-[11px] text-slate-400">Model</label>
+                <button
+                  type="button"
+                  disabled={loadingModels}
+                  onClick={handleLoadModels}
+                  className="inline-flex items-center gap-1 text-[11px] text-fuchsia-300 hover:text-fuchsia-200 disabled:opacity-50 cursor-pointer"
+                  title="Query your AI provider endpoint for models enabled on your key"
+                >
+                  {loadingModels ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3 h-3" />
+                  )}
+                  Load Available Models
+                </button>
+              </div>
+              {availableModels.length > 0 ? (
+                <div className="space-y-1.5">
+                  <select
+                    value={availableModels.some((m) => m.id === model) ? model : '__custom__'}
+                    onChange={(e) => {
+                      if (e.target.value !== '__custom__') {
+                        setModel(e.target.value);
+                      }
+                    }}
+                    className="w-full rounded-lg border border-fuchsia-500/40 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-white focus:border-fuchsia-400 focus:outline-none"
+                  >
+                    {!availableModels.some((m) => m.id === model) && (
+                      <option value="__custom__">Custom: {model || '(enter below)'}</option>
+                    )}
+                    {availableModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.id}
+                        {m.display_name && m.display_name !== m.id ? ` — ${m.display_name}` : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={model}
+                    onChange={(e) => setModel(e.target.value)}
+                    placeholder={DEFAULT_MODELS[provider]}
+                    className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-[11px] font-mono text-slate-300 focus:border-fuchsia-500 focus:outline-none"
+                  />
+                </div>
+              ) : (
+                <input
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  placeholder={DEFAULT_MODELS[provider]}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-white focus:border-fuchsia-500 focus:outline-none"
+                />
+              )}
             </div>
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">

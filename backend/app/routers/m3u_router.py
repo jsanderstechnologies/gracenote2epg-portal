@@ -16,6 +16,7 @@ from ..ai_match_service import (
     AiMatchError,
     ai_match_m3u_channels,
     apply_ai_matches,
+    list_available_ai_models,
     test_ai_connection,
 )
 from ..auth import require_auth, require_xmltv_access
@@ -465,6 +466,17 @@ def put_ai_config(payload: AiMatchConfigRequest):
         return get_db().save_ai_match_config(payload.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@api_router.post("/ai-config/models")
+async def get_ai_models(payload: Optional[AiMatchConfigRequest] = None):
+    try:
+        override = payload.model_dump() if payload is not None else None
+        return await run_in_threadpool(list_available_ai_models, override)
+    except AiMatchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to load AI models: {exc}") from exc
 
 
 @api_router.post("/ai-config/test")

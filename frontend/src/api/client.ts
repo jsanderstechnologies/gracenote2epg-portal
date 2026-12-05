@@ -489,6 +489,15 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+  listAiModels: (payload?: {
+    provider: 'gemini' | 'openai' | 'openai_compatible';
+    api_key?: string;
+    base_url?: string;
+  }) =>
+    request<{ provider: string; models: Array<{ id: string; display_name: string }> }>(
+      '/api/m3u/ai-config/models',
+      { method: 'POST', body: JSON.stringify(payload || {}) }
+    ),
   testAiMatchConfig: (payload?: {
     provider: 'gemini' | 'openai' | 'openai_compatible';
     api_key?: string;
