@@ -245,7 +245,7 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
           overwrite_existing: overwriteExisting,
           dry_run: dryRun,
           min_confidence: minConfidence,
-          max_channels: 100,
+          max_channels: 250,
         },
         (entry) => appendLog(entry.level, entry.message, entry.ts)
       );

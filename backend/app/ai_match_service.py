@@ -12,10 +12,19 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
-from .database import get_db
-from .m3u_service import (
+from .channel_aliases import (
+    CANONICAL_TO_TOKENS,
     COUNTRY_PREFIX_RE,
     NOISE_WORDS_RE,
+    canonical_keys_for_text,
+    clean_channel_name,
+    detect_feed_preferences,
+    extract_embedded_callsigns,
+    is_epg_hd_feed,
+    is_epg_west_feed,
+)
+from .database import get_db
+from .m3u_service import (
     _callsign_variants,
     _norm_chno,
     extract_logo_asset_id,
@@ -127,7 +136,7 @@ class AiMatchError(RuntimeError):
 
 
 def _tokenize_words(text: str) -> List[str]:
-    s = COUNTRY_PREFIX_RE.sub("", (text or "").strip())
+    s = clean_channel_name(text)
     s = NOISE_WORDS_RE.sub(" ", s.lower())
     raw_words = re.findall(r"[a-z0-9&]+", s)
     expanded: List[str] = []
@@ -135,6 +144,11 @@ def _tokenize_words(text: str) -> List[str]:
         expanded.append(w)
         if w in ALIAS_EXPANSIONS:
             expanded.extend(ALIAS_EXPANSIONS[w])
+    # Also expand any canonical alias tokens so e.g. "Animal Planet" includes "apl" & "Fox News" includes "fnc"
+    for ckey in canonical_keys_for_text(text):
+        for tok in CANONICAL_TO_TOKENS.get(ckey, ()):
+            if tok not in expanded:
+                expanded.append(tok)
     return expanded
 
 
@@ -620,12 +634,16 @@ def _build_epg_entries(profile_ids: List[str]) -> List[Dict[str, Any]]:
                     label = f"{label} [{' / '.join(extra)}]"
 
             cs_tokens = set(_callsign_variants(call_sign))
+            canonical_keys = set(canonical_keys_for_text(call_sign))
             for dn in all_names:
                 cs_tokens.update(_callsign_variants(dn))
+                canonical_keys.update(canonical_keys_for_text(dn))
             if affiliate:
                 cs_tokens.update(_callsign_variants(affiliate))
+                canonical_keys.update(canonical_keys_for_text(affiliate))
             if logo_hint and not (logo_hint.startswith("s") and logo_hint[1:].isdigit()):
                 cs_tokens.update(_callsign_variants(logo_hint))
+                canonical_keys.update(canonical_keys_for_text(logo_hint))
 
             words = set(
                 _tokenize_words(
@@ -681,6 +699,9 @@ def _build_epg_entries(profile_ids: List[str]) -> List[Dict[str, Any]]:
                     "display": display,
                     "label": label,
                     "cs_tokens": cs_tokens,
+                    "canonical_keys": canonical_keys,
+                    "is_west": is_epg_west_feed(ch),
+                    "is_hd": is_epg_hd_feed(ch),
                     "words": words,
                     "cat_words": cat_words,
                     "show_words": show_words,
@@ -694,9 +715,9 @@ def _build_epg_entries(profile_ids: List[str]) -> List[Dict[str, Any]]:
 def _shortlist_candidates(
     m3u_ch: Dict[str, Any],
     epg_entries: List[Dict[str, Any]],
-    limit: int = 12,
+    limit: int = 18,
 ) -> List[Dict[str, Any]]:
-    """Rank EPG entries using ALL available playlist & EPG fields to keep LLM prompts compact & accurate."""
+    """Rank EPG entries using ALL available playlist & EPG fields + 150+ TV aliases."""
     raw_name = (m3u_ch.get("custom_name") or m3u_ch.get("name") or "").strip()
     orig_name = (m3u_ch.get("name") or "").strip()
     tvg_name = (m3u_ch.get("tvg_name") or "").strip()
@@ -708,25 +729,30 @@ def _shortlist_candidates(
     tid_tokens, tid_chno = extract_tvg_id_parts(tvg_id)
     chno = _norm_chno(m3u_ch.get("custom_chno") or m3u_ch.get("tvg_chno") or tid_chno or "")
 
-    # Gather callsign tokens across ALL text fields (name, custom_name, tvg_name, tvg_id, logo_hint)
+    # Gather callsign tokens + canonical alias keys across ALL text fields
     ch_cs_tokens: set[str] = set()
+    ch_canonical: set[str] = set()
     for field_val in (raw_name, orig_name, tvg_name, tvg_id, logo_hint):
         if not field_val:
             continue
         ch_cs_tokens.update(_callsign_variants(field_val))
+        ch_canonical.update(canonical_keys_for_text(field_val))
+        for cs in extract_embedded_callsigns(field_val):
+            ch_cs_tokens.add(cs.lower())
         for paren in re.findall(r"[\(\[]([^\)\]]+)[\)\]]", field_val):
             ch_cs_tokens.update(_callsign_variants(paren))
+            ch_canonical.update(canonical_keys_for_text(paren))
     for t in tid_tokens:
         ch_cs_tokens.update(_callsign_variants(t))
+        ch_canonical.update(canonical_keys_for_text(t))
 
     ch_words = set(_tokenize_words(f"{raw_name} {orig_name} {tvg_name} {tvg_id} {logo_hint}"))
     group_words = set(_tokenize_words(eff_group))
     ch_networks = (ch_words | group_words) & NETWORK_HINTS
-    clean_name_low = COUNTRY_PREFIX_RE.sub("", f"{raw_name} {tvg_name}".strip()).strip().lower()
+    clean_name_low = clean_channel_name(f"{raw_name} {tvg_name}".strip()).lower()
     tid_token_set = set(tid_tokens)
 
-    wants_west = bool(re.search(r"\b(west|pacific|pst|pdt)\b", f"{raw_name} {tvg_name} {eff_group}", re.IGNORECASE))
-    wants_east = bool(re.search(r"\b(east|eastern|est|edt)\b", f"{raw_name} {tvg_name} {eff_group}", re.IGNORECASE))
+    wants_west, wants_east, wants_hd = detect_feed_preferences(f"{raw_name} {tvg_name} {eff_group}")
 
     scored: List[Tuple[float, Dict[str, Any]]] = []
     for e in epg_entries:
@@ -734,18 +760,22 @@ def _shortlist_candidates(
 
         # 0. Exact station ID / Gracenote logo asset ID match (strongest possible signal)
         if logo_asset and (logo_asset == e["logo_asset"] or logo_asset == e["station_id"]):
-            score += 2.0
+            score += 2.2
         if e["station_id"] and e["station_id"] in tid_token_set:
-            score += 2.0
+            score += 2.2
+
+        # 0b. Canonical network alias match (e.g. "Animal Planet" <-> "APLHD", "Fox News" <-> "FNCHD")
+        if ch_canonical and (ch_canonical & e["canonical_keys"]):
+            score += 1.8
 
         # 1. Callsign token overlap across name, tvg_name, tvg_id, logo_hint
         common_cs = ch_cs_tokens & e["cs_tokens"]
         if common_cs:
             max_len = max(len(t) for t in common_cs)
             if max_len >= 3:
-                score += 1.2
+                score += 1.3
             elif max_len >= 2:
-                score += 0.6
+                score += 0.65
 
         # 2. Known network/affiliate match (ABC, CBS, ESPN, HBO, etc.)
         if ch_networks and (ch_networks & e["words"]):
@@ -755,26 +785,30 @@ def _shortlist_candidates(
         if ch_words and e["words"]:
             overlap = len(ch_words & e["words"])
             if overlap:
-                score += min(0.75, overlap * 0.25)
+                score += min(0.85, overlap * 0.25)
 
         # 4. Group <-> EPG category alignment (e.g. "USA Sports" <-> "Sports", "News" <-> "News")
         if group_words and e["cat_words"] and (group_words & e["cat_words"]):
             score += 0.25
 
-        # 5. Channel number match (custom_chno / tvg_chno / embedded Zap2it tvg-id chno)
+        # 5. Channel number match (stronger for subchannels like 5.1, softer for plain integers)
         if chno and e["norm_chno"] and chno == e["norm_chno"]:
-            score += 0.45
+            score += 0.65 if ("." in chno or "-" in chno or tid_chno) else 0.25
 
         # 6. Substring / SequenceMatcher similarity
         if clean_name_low and e["search_str"]:
             ratio = difflib.SequenceMatcher(None, clean_name_low, e["search_str"]).ratio()
             score += ratio * 0.45
 
-        # 7. East / West feed hint alignment
-        if wants_west and re.search(r"(west|\bw\b|hdp\b|p\b)", e["search_str"]):
-            score += 0.15
-        elif wants_east and re.search(r"(east|\be\b|hde\b)", e["search_str"]):
-            score += 0.15
+        # 7. East / West & HD feed alignment
+        if wants_west:
+            score += 0.2 if e["is_west"] else -0.1
+        elif wants_east:
+            score += 0.2 if not e["is_west"] else -0.1
+        elif not e["is_west"]:
+            score += 0.05
+        if wants_hd and e["is_hd"]:
+            score += 0.05
 
         if score > 0.12:
             scored.append((score, e))
@@ -850,7 +884,7 @@ def ai_match_m3u_channels(
         else float(cfg["min_confidence"])
     )
     batch_size = int(cfg.get("batch_size") or 20)
-    max_channels = max(1, min(int(max_channels or 100), 300))
+    max_channels = max(1, min(int(max_channels or 250), 500))
 
     mode_label = "Preview" if dry_run else "Match & Apply"
     _emit(
@@ -867,11 +901,11 @@ def ai_match_m3u_channels(
             "Selected EPG profile(s) have no channels yet. Run an EPG grab first."
         )
     epg_by_key = {e["epg_key"]: e for e in epg_entries}
-    use_shared_catalog = len(epg_entries) <= 80
+    use_shared_catalog = len(epg_entries) <= 120
     _emit(
         "info",
         f"Loaded {len(epg_entries)} EPG channel(s) from {len(target_profiles)} profile(s) "
-        f"({'full shared catalog' if use_shared_catalog else 'per-channel top-12 candidate shortlisting'})",
+        f"({'full shared catalog' if use_shared_catalog else 'per-channel top-18 candidate shortlisting'})",
     )
 
     # Build per-source disabled groups map (strictly respect enabled groups!)
@@ -990,7 +1024,7 @@ def ai_match_m3u_channels(
                 item["logo_hint"] = logo_hint
 
             if not use_shared_catalog:
-                cands = _shortlist_candidates(ch, epg_entries, limit=12)
+                cands = _shortlist_candidates(ch, epg_entries, limit=18)
                 if not cands:
                     no_cand_count += 1
                     continue

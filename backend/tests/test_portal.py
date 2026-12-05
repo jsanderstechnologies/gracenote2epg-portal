@@ -2186,6 +2186,90 @@ http://iptv.local/sd_abc.ts
     assert ch_after["enabled"] is True
 
 
+def test_real_world_gracenote_alias_and_anti_false_positive_matching(client):
+    """Verify real-world Gracenote callsign aliases, East/West disambiguation, embedded callsigns,
+    and strict anti-false-positive guards (no blind integer chno or bare ABC/CBS hijacking).
+    """
+    epg_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="gracenote2epg">
+  <channel id="1001.gracenote2epg"><display-name>360 FNCHD</display-name><display-name>FNCHD</display-name><display-name>360</display-name></channel>
+  <channel id="1002.gracenote2epg"><display-name>278 DSCHD</display-name><display-name>DSCHD</display-name><display-name>278</display-name></channel>
+  <channel id="1003.gracenote2epg"><display-name>282 APLHD</display-name><display-name>APLHD</display-name><display-name>282</display-name></channel>
+  <channel id="1004.gracenote2epg"><display-name>296 TOONHD</display-name><display-name>TOONHD</display-name><display-name>296</display-name></channel>
+  <channel id="1005.gracenote2epg"><display-name>249 CMDYHD</display-name><display-name>CMDYHD</display-name><display-name>249</display-name></channel>
+  <channel id="1006.gracenote2epg"><display-name>202 CNNH</display-name><display-name>CNNH</display-name><display-name>202</display-name></channel>
+  <channel id="1007.gracenote2epg"><display-name>501 HBOE</display-name><display-name>HBOE</display-name><display-name>501</display-name></channel>
+  <channel id="1008.gracenote2epg"><display-name>504 HBOW</display-name><display-name>HBOW</display-name><display-name>504</display-name></channel>
+  <channel id="1009.gracenote2epg"><display-name>206 ESPNHD</display-name><display-name>ESPNHD</display-name><display-name>206</display-name></channel>
+  <channel id="1010.gracenote2epg"><display-name>209 ESPN2HD</display-name><display-name>ESPN2HD</display-name><display-name>209</display-name></channel>
+  <channel id="1011.gracenote2epg"><display-name>10.1 KAKEDT</display-name><display-name>ABC</display-name><display-name>KAKEDT</display-name><display-name>10.1</display-name></channel>
+</tv>
+"""
+    profile_paths("default")["xmltv_file"].write_text(epg_xml, encoding="utf-8")
+
+    m3u = """#EXTM3U
+#EXTINF:-1 tvg-chno="1" group-title="News",|US| Fox News Channel FHD
+http://iptv.local/foxnews.ts
+#EXTINF:-1 tvg-chno="2" group-title="Doc",USA - Discovery Channel (60fps)
+http://iptv.local/disc.ts
+#EXTINF:-1 tvg-chno="3" group-title="Doc",US: Animal Planet HD
+http://iptv.local/apl.ts
+#EXTINF:-1 tvg-chno="4" group-title="Kids",US | KIDS | Cartoon Network
+http://iptv.local/cn.ts
+#EXTINF:-1 tvg-chno="5" group-title="Comedy",Comedy Central 1080p
+http://iptv.local/cc.ts
+#EXTINF:-1 tvg-chno="6" group-title="News",US: CNN
+http://iptv.local/cnn.ts
+#EXTINF:-1 tvg-chno="7" group-title="Movies",US: HBO East HD
+http://iptv.local/hboe.ts
+#EXTINF:-1 tvg-chno="8" group-title="Movies",US: HBO West HD
+http://iptv.local/hbow.ts
+#EXTINF:-1 tvg-chno="9" group-title="Sports",US: ESPN 2 FHD
+http://iptv.local/espn2.ts
+#EXTINF:-1 tvg-chno="10" group-title="Locals",US: ABC 10 KAKE Wichita
+http://iptv.local/kake.ts
+#EXTINF:-1 tvg-chno="206" group-title="UK News",UK: Sky News
+http://iptv.local/skynews.ts
+#EXTINF:-1 tvg-chno="55" group-title="Locals",US: Random City ABC
+http://iptv.local/rand_abc.ts
+"""
+    res = client.post(
+        "/api/m3u/sources/paste",
+        json={"id": "real-iptv", "name": "Real IPTV", "content": m3u, "auto_match": True},
+    )
+    assert res.status_code == 201
+    # 10 real matches; Sky News (fake chno 206) and Random City ABC MUST remain unmatched!
+    assert res.json()["auto_match"]["matched"] == 10
+    assert res.json()["auto_match"]["unmatched"] == 2
+
+    by_name = {
+        c["name"]: c["epg_channel_id"]
+        for c in client.get("/api/m3u/channels?source_id=real-iptv").json()["channels"]
+    }
+    assert by_name["|US| Fox News Channel FHD"] == "1001.gracenote2epg"
+    assert by_name["USA - Discovery Channel (60fps)"] == "1002.gracenote2epg"
+    assert by_name["US: Animal Planet HD"] == "1003.gracenote2epg"
+    assert by_name["US | KIDS | Cartoon Network"] == "1004.gracenote2epg"
+    assert by_name["Comedy Central 1080p"] == "1005.gracenote2epg"
+    assert by_name["US: CNN"] == "1006.gracenote2epg"
+    assert by_name["US: HBO East HD"] == "1007.gracenote2epg"
+    assert by_name["US: HBO West HD"] == "1008.gracenote2epg"
+    assert by_name["US: ESPN 2 FHD"] == "1010.gracenote2epg"
+    assert by_name["US: ABC 10 KAKE Wichita"] == "1011.gracenote2epg"
+    # Anti-false-positive assertions
+    assert by_name["UK: Sky News"] == ""
+    assert by_name["US: Random City ABC"] == ""
+
+    # Verify AI shortlister ranks APLHD #1 for Animal Planet and FNCHD #1 for Fox News
+    from app.ai_match_service import _build_epg_entries, _shortlist_candidates
+
+    entries = _build_epg_entries(["default"])
+    top_apl = _shortlist_candidates({"name": "US: Animal Planet", "group_title": "Doc"}, entries, limit=5)
+    assert top_apl[0]["channel_id"] == "1003.gracenote2epg"
+    top_fnc = _shortlist_candidates({"name": "Fox News Channel", "group_title": "News"}, entries, limit=5)
+    assert top_fnc[0]["channel_id"] == "1001.gracenote2epg"
+
+
 
 
 

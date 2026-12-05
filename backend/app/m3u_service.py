@@ -15,6 +15,21 @@ from xml.sax.saxutils import escape as xml_escape
 
 import requests
 
+from .channel_aliases import (
+    CALLSIGN_SUFFIX_RE,
+    COUNTRY_PREFIX_RE,
+    GENERIC_AFFILIATE_TOKENS,
+    NOISE_WORDS_RE,
+    callsign_variants as _callsign_variants,
+    canonical_keys_for_text,
+    clean_channel_name,
+    detect_feed_preferences,
+    extract_embedded_callsigns,
+    is_epg_hd_feed,
+    is_epg_west_feed,
+    norm_token as _norm_token,
+    significant_words,
+)
 from .database import get_db
 from .profiles import profile_paths, validate_profile_id
 from .settings import get_settings
@@ -27,15 +42,6 @@ from .xmltv_service import browse_xmltv_channels, channel_number_sort_key
 
 SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 ATTR_RE = re.compile(r'([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s,]+))')
-NOISE_WORDS_RE = re.compile(
-    r"\b(hd|sd|fhd|uhd|4k|hdtv|dt|tv|east|west|us|usa|ca|can|uk|live|backup|hevc|60fps|vip|raw)\b",
-    re.IGNORECASE,
-)
-COUNTRY_PREFIX_RE = re.compile(
-    r"^\s*(?:\[[A-Z]{2,3}\]|[A-Z]{2,3}\s*[:|\-–])\s*",
-    re.IGNORECASE,
-)
-CALLSIGN_SUFFIX_RE = re.compile(r"(hdp|hd|dt|tv|sd)$", re.IGNORECASE)
 
 M3U_FETCH_HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; Gracenote2EPG-Portal/1.4)",
@@ -334,27 +340,6 @@ def get_all_epg_catalog() -> Dict[str, Any]:
     return {"profiles": catalog}
 
 
-def _norm_token(text: str) -> str:
-    s = COUNTRY_PREFIX_RE.sub("", (text or "").strip())
-    s = NOISE_WORDS_RE.sub(" ", s.lower())
-    return re.sub(r"[^a-z0-9]+", "", s)
-
-
-def _callsign_variants(call_sign: str) -> List[str]:
-    """Generate clean lookup tokens for Gracenote callsigns (e.g. ESPNHD -> espnhd, espn)."""
-    raw = re.sub(r"[^a-z0-9]+", "", (call_sign or "").lower())
-    if not raw:
-        return []
-    out = [raw]
-    stripped = CALLSIGN_SUFFIX_RE.sub("", raw)
-    if stripped and len(stripped) >= 2 and stripped != raw:
-        out.append(stripped)
-    norm = _norm_token(call_sign)
-    if norm and len(norm) >= 2 and norm not in out:
-        out.append(norm)
-    return out
-
-
 def _norm_chno(val: str) -> str:
     s = (val or "").strip()
     if not s:
@@ -449,6 +434,70 @@ def extract_tvg_id_parts(tvg_id: str) -> Tuple[List[str], str]:
     return tokens, embedded_chno
 
 
+def _pick_best_epg_candidate(
+    candidates: List[Tuple[str, str, Dict[str, Any]]],
+    wants_west: bool,
+    wants_east: bool,
+    wants_hd: bool,
+    preferred_chno: str = "",
+    ch_words: Optional[set[str]] = None,
+) -> Tuple[str, str]:
+    """Select the single best EPG candidate when multiple profiles/feeds match the same key."""
+    if len(candidates) == 1:
+        return (candidates[0][0], candidates[0][1])
+
+    best_score = -10_000.0
+    best_target = (candidates[0][0], candidates[0][1])
+    for idx, (pid_c, cid_c, meta_c) in enumerate(candidates):
+        score = 0.0
+        epg_west = is_epg_west_feed(meta_c)
+        epg_hd = is_epg_hd_feed(meta_c)
+
+        # Feed region preference: match West if requested; otherwise prefer East / non-West
+        if wants_west:
+            score += 4.0 if epg_west else -2.0
+        elif wants_east:
+            score += 3.0 if not epg_west else -3.0
+        else:
+            score += 1.5 if not epg_west else -1.0
+
+        # Prefer HD feeds by default (or when channel explicitly mentions HD/FHD/4K)
+        if wants_hd:
+            score += 1.5 if epg_hd else 0.0
+        else:
+            score += 0.5 if epg_hd else 0.0
+
+        # Channel number tie-breaker
+        if preferred_chno and _norm_chno(meta_c.get("channel_number", "")) == preferred_chno:
+            score += 2.0
+
+        # Word overlap tie-breaker (city, affiliate, categories)
+        if ch_words:
+            epg_bag = set(
+                significant_words(
+                    " ".join(
+                        [
+                            meta_c.get("call_sign", ""),
+                            meta_c.get("affiliate", ""),
+                            *(meta_c.get("display_names") or []),
+                            *(meta_c.get("sample_categories") or []),
+                            *(meta_c.get("sample_titles") or []),
+                        ]
+                    )
+                )
+            )
+            score += min(2.0, len(ch_words & epg_bag) * 0.5)
+
+        # Preserve profile priority order on ties
+        score -= idx * 0.01
+
+        if score > best_score:
+            best_score = score
+            best_target = (pid_c, cid_c)
+
+    return best_target
+
+
 def auto_match_m3u_channels(
     source_id: Optional[str] = None,
     profile_ids: Optional[List[str]] = None,
@@ -456,23 +505,26 @@ def auto_match_m3u_channels(
     overwrite_existing: bool = False,
     groups: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Automatically match enabled M3U/Stalker channels in enabled groups using all available fields."""
+    """Automatically match M3U/Stalker channels in enabled groups using all available fields & TV aliases."""
     db = get_db()
     all_profiles = [p["id"] for p in db.list_profiles()]
     target_profiles = [pid for pid in (profile_ids or all_profiles) if pid in all_profiles]
 
-    # Build lookup indexes across target profiles in priority order
+    # Build multi-candidate lookup indexes across target profiles in priority order
     by_exact_id: Dict[str, Tuple[str, str]] = {}
     by_logo_asset: Dict[str, Tuple[str, str]] = {}
-    by_callsign: Dict[str, Tuple[str, str]] = {}
-    by_name: Dict[str, Tuple[str, str]] = {}
+    by_callsign: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = {}
+    by_canonical: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = {}
+    by_name: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = {}
     by_chno: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = {}
+    epg_word_index: List[Tuple[str, str, Dict[str, Any], set[str], set[str], set[str]]] = []
 
     for pid in target_profiles:
         for ch in browse_xmltv_channels(pid):
             cid = ch["channel_id"]
             sid = ch["station_id"]
             target = (pid, cid)
+            entry = (pid, cid, ch)
             by_exact_id.setdefault(cid.lower(), target)
             by_exact_id.setdefault(sid.lower(), target)
 
@@ -481,32 +533,78 @@ def auto_match_m3u_channels(
                 by_logo_asset.setdefault(epg_asset, target)
                 by_exact_id.setdefault(epg_asset, target)
 
-            for cs_tok in _callsign_variants(ch.get("call_sign", "")):
-                if len(cs_tok) >= 2:
-                    by_callsign.setdefault(cs_tok, target)
+            call_sign = (ch.get("call_sign") or "").strip()
+            for cs_tok in _callsign_variants(call_sign):
+                if len(cs_tok) >= 2 and cs_tok not in GENERIC_AFFILIATE_TOKENS:
+                    by_callsign.setdefault(cs_tok, []).append(entry)
 
-            for dn in ch.get("display_names", []):
+            for ckey in canonical_keys_for_text(call_sign):
+                by_canonical.setdefault(ckey, []).append(entry)
+
+            all_dns = [d.strip() for d in (ch.get("display_names") or []) if d and d.strip()]
+            for dn in all_dns:
                 # Skip bare channel number display-names from name index
-                if dn.replace(".", "", 1).isdigit():
+                if dn.replace(".", "", 1).replace("-", "", 1).isdigit():
                     continue
+                for ckey in canonical_keys_for_text(dn):
+                    if entry not in by_canonical.get(ckey, []):
+                        by_canonical.setdefault(ckey, []).append(entry)
+
                 for tok in _callsign_variants(dn):
-                    if len(tok) >= 2:
-                        by_name.setdefault(tok, target)
+                    if len(tok) >= 2 and tok not in GENERIC_AFFILIATE_TOKENS:
+                        by_name.setdefault(tok, []).append(entry)
                 # Also index without leading channel number (e.g. "5.1 KGTV" -> "kgtv")
-                no_num = re.sub(r"^\s*\d+(?:\.\d+)?\s+", "", dn).strip()
+                no_num = re.sub(r"^\s*\d+(?:[.\-]\d+)?\s+", "", dn).strip()
                 if no_num and no_num != dn:
                     for tok in _callsign_variants(no_num):
-                        if len(tok) >= 2:
-                            by_name.setdefault(tok, target)
+                        if len(tok) >= 2 and tok not in GENERIC_AFFILIATE_TOKENS:
+                            by_name.setdefault(tok, []).append(entry)
 
-            if ch.get("affiliate"):
-                for tok in _callsign_variants(ch["affiliate"]):
-                    if len(tok) >= 3:
-                        by_name.setdefault(tok, target)
+            # Index non-generic affiliate names (e.g. "Turner Classic Movies", "ESPN", NOT bare "ABC"/"CBS"/"NBC"/"FOX")
+            aff = (ch.get("affiliate") or "").strip()
+            if aff:
+                for ckey in canonical_keys_for_text(aff):
+                    if entry not in by_canonical.get(ckey, []):
+                        by_canonical.setdefault(ckey, []).append(entry)
+                for tok in _callsign_variants(aff):
+                    if len(tok) >= 3 and tok not in GENERIC_AFFILIATE_TOKENS:
+                        by_name.setdefault(tok, []).append(entry)
 
             chno = _norm_chno(ch.get("channel_number", ""))
             if chno:
-                by_chno.setdefault(chno, []).append((pid, cid, ch))
+                by_chno.setdefault(chno, []).append(entry)
+
+            # Precompute word sets for safe token-set matching
+            name_words = set(
+                significant_words(
+                    " ".join(
+                        [
+                            call_sign,
+                            aff if aff.lower() not in GENERIC_AFFILIATE_TOKENS else "",
+                            *[
+                                re.sub(r"^\s*\d+(?:[.\-]\d+)?\s+", "", dn)
+                                for dn in all_dns
+                                if not dn.replace(".", "", 1).replace("-", "", 1).isdigit()
+                            ],
+                        ]
+                    )
+                )
+            )
+            num_tokens = {w for w in name_words if any(c.isdigit() for c in w)}
+            context_words = set(
+                significant_words(
+                    " ".join(
+                        [
+                            call_sign,
+                            aff,
+                            *all_dns,
+                            *(ch.get("sample_categories") or []),
+                            *(ch.get("sample_titles") or []),
+                        ]
+                    )
+                )
+            )
+            epg_word_index.append((pid, cid, ch, name_words, num_tokens, context_words))
 
     # Track per-source disabled groups so auto-match NEVER matches disabled groups
     disabled_groups_by_source: Dict[str, set[str]] = {}
@@ -550,9 +648,19 @@ def auto_match_m3u_channels(
             continue
 
         found: Optional[Tuple[str, str]] = None
+        raw_name = (ch.get("custom_name") or ch.get("name") or "").strip()
+        tvg_name = (ch.get("tvg_name") or "").strip()
+        tvg_id = (ch.get("tvg_id") or "").strip()
+        logo_hint = extract_logo_hint(ch.get("custom_logo") or ch.get("tvg_logo") or "")
+        if logo_hint.startswith("s") and logo_hint[1:].isdigit():
+            logo_hint = ""  # checked as numeric asset ID in Tier 2
+
+        wants_west, wants_east, wants_hd = detect_feed_preferences(f"{raw_name} {tvg_name} {eff_group}")
+        tid_tokens, tid_chno = extract_tvg_id_parts(tvg_id)
+        pref_chno = _norm_chno(ch.get("custom_chno") or ch.get("tvg_chno") or tid_chno or "")
+        ch_words = set(significant_words(f"{raw_name} {tvg_name} {logo_hint} {eff_group}"))
 
         # 1. Exact tvg-id / Zap2it station ID match
-        tid_tokens, tid_chno = extract_tvg_id_parts(ch.get("tvg_id") or "")
         for tok in tid_tokens:
             if tok in by_exact_id:
                 found = by_exact_id[tok]
@@ -569,79 +677,135 @@ def auto_match_m3u_channels(
                     found = by_exact_id[asset_id]
                     break
 
-        # 3. Normalized custom_name / name / tvg_name / tvg_id / logo filename stem against EPG callsign or display name
+        # 3. Embedded 4-letter broadcast callsigns (e.g. "US: ABC 10 KAKE Wichita", "CBS 12 WRDW")
         if not found:
-            logo_hint = extract_logo_hint(ch.get("custom_logo") or ch.get("tvg_logo") or "")
-            if logo_hint.startswith("s") and logo_hint[1:].isdigit():
-                logo_hint = ""  # already checked as numeric asset ID above
+            for field_val in (raw_name, ch.get("name"), tvg_name, tvg_id, logo_hint):
+                if not field_val:
+                    continue
+                for cs in extract_embedded_callsigns(field_val):
+                    cs_low = cs.lower()
+                    if cs_low in by_callsign:
+                        found = _pick_best_epg_candidate(
+                            by_callsign[cs_low], wants_west, wants_east, wants_hd, pref_chno, ch_words
+                        )
+                        break
+                if found:
+                    break
+
+        # 4. Exact callsign, canonical TV alias (150+ networks), or exact display-name match
+        if not found:
             for candidate in (
                 ch.get("custom_name"),
                 ch.get("name"),
-                ch.get("tvg_name"),
-                ch.get("tvg_id"),
+                tvg_name,
+                tvg_id,
                 logo_hint,
             ):
                 if not candidate:
                     continue
-                cands = [candidate]
-                no_num = re.sub(r"^\s*\d+(?:\.\d+)?\s+", "", candidate).strip()
-                if no_num and no_num != candidate:
+                # 4a. Canonical alias match (e.g. "US: Fox News FHD" -> FNCHD, "Animal Planet" -> APLHD)
+                for ckey in canonical_keys_for_text(candidate):
+                    if ckey in by_canonical:
+                        found = _pick_best_epg_candidate(
+                            by_canonical[ckey], wants_west, wants_east, wants_hd, pref_chno, ch_words
+                        )
+                        break
+                if found:
+                    break
+
+                # 4b. Direct callsign / non-generic display-name variants
+                cleaned = clean_channel_name(candidate)
+                cands = [cleaned]
+                no_num = re.sub(r"^\s*\d+(?:[.\-]\d+)?\s+", "", cleaned).strip()
+                if no_num and no_num != cleaned:
                     cands.append(no_num)
-                # Extract parenthesized/bracketed callsigns e.g. "CBS 2 (WCBS)" -> "WCBS"
                 for paren in re.findall(r"[\(\[]([^\)\]]+)[\)\]]", candidate):
                     cands.append(paren)
 
                 for c_str in cands:
                     for tok in _callsign_variants(c_str):
-                        if len(tok) < 2:
+                        if len(tok) < 2 or tok in GENERIC_AFFILIATE_TOKENS:
                             continue
                         if tok in by_callsign:
-                            found = by_callsign[tok]
+                            found = _pick_best_epg_candidate(
+                                by_callsign[tok], wants_west, wants_east, wants_hd, pref_chno, ch_words
+                            )
                             break
                         if tok in by_name:
-                            found = by_name[tok]
+                            found = _pick_best_epg_candidate(
+                                by_name[tok], wants_west, wants_east, wants_hd, pref_chno, ch_words
+                            )
                             break
                     if found:
                         break
                 if found:
                     break
 
-        # 4. Optional channel number match (custom_chno / tvg_chno / embedded Zap2it tvg-id chno)
-        #    When multiple profiles share a number, disambiguate using name/tvg_name/group/categories!
-        if not found and match_by_number:
-            cno = _norm_chno(ch.get("custom_chno") or ch.get("tvg_chno") or tid_chno or "")
-            if cno and cno in by_chno:
-                cno_candidates = by_chno[cno]
-                if len(cno_candidates) == 1:
-                    found = (cno_candidates[0][0], cno_candidates[0][1])
-                else:
-                    ch_bag = set(
-                        re.findall(
-                            r"[a-z0-9]+",
-                            f"{ch.get('custom_name') or ''} {ch.get('name') or ''} {ch.get('tvg_name') or ''} {eff_group}".lower(),
-                        )
+        # 5. Safe multi-word token-set match (strict number parity so ESPN != ESPN 2 and HBO != HBO 2)
+        if not found:
+            name_only_words = set(significant_words(f"{raw_name} {tvg_name}")) - GENERIC_AFFILIATE_TOKENS
+            if len(name_only_words) >= 2:
+                ch_nums = {w for w in significant_words(f"{raw_name} {tvg_name}") if any(c.isdigit() for c in w)}
+                scored_fuzzy: List[Tuple[float, Tuple[str, str, Dict[str, Any]]]] = []
+                for pid_e, cid_e, meta_e, e_words, e_nums, _ in epg_word_index:
+                    e_non_gen = e_words - GENERIC_AFFILIATE_TOKENS
+                    if not e_non_gen:
+                        continue
+                    # Reject if numbered variants disagree (e.g. ESPN 2 vs ESPN, HBO 2 vs HBO)
+                    if ch_nums != e_nums and (ch_nums or e_nums):
+                        continue
+                    inter = name_only_words & e_non_gen
+                    if len(inter) < 2:
+                        continue
+                    dice = (2.0 * len(inter)) / (len(name_only_words) + len(e_non_gen))
+                    if dice >= 0.85:
+                        scored_fuzzy.append((dice, (pid_e, cid_e, meta_e)))
+                if scored_fuzzy:
+                    max_dice = max(s for s, _ in scored_fuzzy)
+                    top_entries = [e for s, e in scored_fuzzy if s >= max_dice - 0.02]
+                    found = _pick_best_epg_candidate(
+                        top_entries, wants_west, wants_east, wants_hd, pref_chno, ch_words
                     )
-                    best_score = -1
-                    best_target = (cno_candidates[0][0], cno_candidates[0][1])
-                    for pid_c, cid_c, meta_c in cno_candidates:
-                        epg_bag = set(
-                            re.findall(
-                                r"[a-z0-9]+",
-                                " ".join(
-                                    [
-                                        meta_c.get("call_sign", ""),
-                                        meta_c.get("affiliate", ""),
-                                        *(meta_c.get("display_names") or []),
-                                        *(meta_c.get("sample_categories") or []),
-                                    ]
-                                ).lower(),
+
+        # 6. Safe channel number fallback (custom_chno / tvg_chno / embedded Zap2it tvg-id chno)
+        #    OTA subchannels (5.1), Zap2it embedded numbers, and generic unnamed feeds match directly;
+        #    plain integer IPTV channel numbers require at least one text/category signal so sequential
+        #    IPTV numbering (1, 2, 3, ..., 206) never hijacks unrelated EPG channels!
+        if not found and match_by_number and pref_chno and pref_chno in by_chno:
+            cno_candidates = by_chno[pref_chno]
+            is_subchannel = "." in pref_chno or "-" in pref_chno
+            is_zap2it_num = bool(tid_chno)
+            is_generic_name = (
+                not raw_name
+                or bool(re.fullmatch(r"(?:ch(?:annel)?|feed|stream)?\s*\d+(?:[.\-]\d+)?", raw_name, re.IGNORECASE))
+            )
+            if is_subchannel or is_zap2it_num or is_generic_name:
+                found = _pick_best_epg_candidate(
+                    cno_candidates, wants_west, wants_east, wants_hd, pref_chno, ch_words
+                )
+            else:
+                # Require at least one overlapping meaningful word (name/affiliate/group/category)
+                ch_bag = set(significant_words(f"{raw_name} {tvg_name} {logo_hint} {eff_group}"))
+                compatible: List[Tuple[str, str, Dict[str, Any]]] = []
+                for pid_c, cid_c, meta_c in cno_candidates:
+                    epg_bag = set(
+                        significant_words(
+                            " ".join(
+                                [
+                                    meta_c.get("call_sign", ""),
+                                    meta_c.get("affiliate", ""),
+                                    *(meta_c.get("display_names") or []),
+                                    *(meta_c.get("sample_categories") or []),
+                                ]
                             )
                         )
-                        overlap = len(ch_bag & epg_bag)
-                        if overlap > best_score:
-                            best_score = overlap
-                            best_target = (pid_c, cid_c)
-                    found = best_target
+                    )
+                    if ch_bag & epg_bag:
+                        compatible.append((pid_c, cid_c, meta_c))
+                if compatible:
+                    found = _pick_best_epg_candidate(
+                        compatible, wants_west, wants_east, wants_hd, pref_chno, ch_words
+                    )
 
         if found:
             db.update_m3u_channel(

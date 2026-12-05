@@ -152,7 +152,7 @@ class AiMatchRunRequest(BaseModel):
     overwrite_existing: bool = False
     dry_run: bool = True
     min_confidence: Optional[float] = None
-    max_channels: int = 100
+    max_channels: int = 250
 
 
 class AiMatchApplyItem(BaseModel):
