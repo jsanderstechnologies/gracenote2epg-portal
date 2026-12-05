@@ -98,18 +98,11 @@ def get_live_streams(category_id: Optional[str] = None) -> List[Dict[str, Any]]:
         chno = ch["effective_chno"]
         logo = ch["effective_logo"]
 
-        num_val = idx
-        if chno:
-            try:
-                f = float(chno)
-                if f.is_integer() and int(f) > 0:
-                    num_val = int(f)
-            except ValueError:
-                pass
-
+        # Keep `num` strictly sequential in the channel-number-sorted order so Xtream
+        # players never invert fractional subchannels (e.g. 5.1) against integer numbers.
         streams.append(
             {
-                "num": num_val,
+                "num": idx,
                 "name": name,
                 "stream_type": "live",
                 "stream_id": int(ch["id"]),

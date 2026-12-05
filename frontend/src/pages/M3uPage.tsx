@@ -53,6 +53,31 @@ const DEFAULT_OUTPUT_CONFIG: M3uOutputConfig = {
   auto_match_on_import: true,
 };
 
+const CHNO_PARSE_RE = /^\s*(\d+)(?:[.\-](\d+))?(.*)$/;
+
+function parseChannelNumberKey(raw?: string | null): [number, number, number, string, string] {
+  const text = (raw || '').trim();
+  if (!text) return [1, 0, 0, '', ''];
+  const m = CHNO_PARSE_RE.exec(text);
+  if (m) {
+    const major = parseInt(m[1], 10);
+    const minor = m[2] !== undefined ? parseInt(m[2], 10) : 0;
+    const suffix = (m[3] || '').trim().toLowerCase();
+    return [0, major, minor, suffix, text.toLowerCase()];
+  }
+  return [1, 0, 0, text.toLowerCase(), text.toLowerCase()];
+}
+
+function compareChannelNumbers(aRaw?: string | null, bRaw?: string | null): number {
+  const a = parseChannelNumberKey(aRaw);
+  const b = parseChannelNumberKey(bRaw);
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return a[1] - b[1];
+  if (a[2] !== b[2]) return a[2] - b[2];
+  if (a[3] !== b[3]) return a[3].localeCompare(b[3]);
+  return a[4].localeCompare(b[4]);
+}
+
 function formatEpgChannelName(
   meta: EpgChannel,
   style: M3uOutputConfig['epg_name_style']
@@ -106,10 +131,11 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
 
-  // Filters
+  // Filters & sorting
   const [sourceFilter, setSourceFilter] = useState('');
   const [groupFilter, setGroupFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'mapped' | 'unmapped' | 'disabled'>('all');
+  const [sortBy, setSortBy] = useState<'chno_asc' | 'chno_desc' | 'name_asc' | 'playlist'>('chno_asc');
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
 
@@ -701,8 +727,60 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
       .slice(0, 120);
   }, [catalog, pickerProfileId, pickerQuery]);
 
-  const totalPages = Math.max(1, Math.ceil(channels.length / PAGE_SIZE));
-  const pagedChannels = channels.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+  const sortedChannels = useMemo(() => {
+    const getChno = (ch: M3uChannel) => {
+      const mappedMeta =
+        ch.epg_profile_id && ch.epg_channel_id
+          ? epgLookup.get(`${ch.epg_profile_id}::${ch.epg_channel_id}`)
+          : undefined;
+      return (
+        ch.custom_chno ||
+        (outputConfig.use_epg_channel_number && mappedMeta?.channel_number) ||
+        ch.tvg_chno ||
+        ''
+      );
+    };
+    const getName = (ch: M3uChannel) => {
+      const mappedMeta =
+        ch.epg_profile_id && ch.epg_channel_id
+          ? epgLookup.get(`${ch.epg_profile_id}::${ch.epg_channel_id}`)
+          : undefined;
+      return (
+        ch.custom_name ||
+        (outputConfig.use_epg_channel_name && mappedMeta
+          ? formatEpgChannelName(mappedMeta, outputConfig.epg_name_style)
+          : '') ||
+        ch.name ||
+        ''
+      ).toLowerCase();
+    };
+
+    const list = [...channels];
+    list.sort((a, b) => {
+      if (sortBy === 'playlist') {
+        if (a.sort_order !== b.sort_order) return a.sort_order - b.sort_order;
+        return a.id - b.id;
+      }
+      if (sortBy === 'name_asc') {
+        const nc = getName(a).localeCompare(getName(b));
+        return nc !== 0 ? nc : compareChannelNumbers(getChno(a), getChno(b));
+      }
+      const chnoA = getChno(a);
+      const chnoB = getChno(b);
+      const hasA = parseChannelNumberKey(chnoA)[0] === 0;
+      const hasB = parseChannelNumberKey(chnoB)[0] === 0;
+      // Keep unnumbered channels at the bottom even in descending channel-number order
+      if (hasA !== hasB) return hasA ? -1 : 1;
+      const cmp = compareChannelNumbers(chnoA, chnoB);
+      if (cmp !== 0) return sortBy === 'chno_desc' ? -cmp : cmp;
+      const nc = getName(a).localeCompare(getName(b));
+      return nc !== 0 ? nc : a.id - b.id;
+    });
+    return list;
+  }, [channels, epgLookup, outputConfig, sortBy]);
+
+  const totalPages = Math.max(1, Math.ceil(sortedChannels.length / PAGE_SIZE));
+  const pagedChannels = sortedChannels.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
   const origin = window.location.origin;
   const keySuffix = xmltvKeyRequired ? '?key=YOUR_XMLTV_API_KEY' : '';
@@ -1384,7 +1462,7 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
         <section className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-hidden">
           {/* Filter & Bulk Bar */}
           <div className="p-4 border-b border-slate-800 space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
                 <input
@@ -1430,6 +1508,20 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                 <option value="unmapped">Unmapped</option>
                 <option value="disabled">Disabled</option>
               </select>
+              <select
+                value={sortBy}
+                onChange={(e) => {
+                  setSortBy(e.target.value as 'chno_asc' | 'chno_desc' | 'name_asc' | 'playlist');
+                  setPage(1);
+                }}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+                title="Channel sort order"
+              >
+                <option value="chno_asc">Sort: Channel # ↑</option>
+                <option value="chno_desc">Sort: Channel # ↓</option>
+                <option value="name_asc">Sort: Name A–Z</option>
+                <option value="playlist">Sort: Playlist Order</option>
+              </select>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -1469,7 +1561,21 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
               <thead className="bg-slate-950/60 uppercase text-slate-400">
                 <tr>
                   <th className="px-4 py-3 w-10">On</th>
-                  <th className="px-3 py-3 w-20">Output Ch #</th>
+                  <th className="px-3 py-3 w-24">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSortBy((prev) => (prev === 'chno_asc' ? 'chno_desc' : 'chno_asc'));
+                        setPage(1);
+                      }}
+                      className="inline-flex items-center gap-1 uppercase text-sky-300 hover:text-sky-200 cursor-pointer"
+                      title="Toggle Channel # ascending / descending"
+                    >
+                      Output Ch #
+                      {sortBy === 'chno_asc' && <ChevronUp className="w-3.5 h-3.5" />}
+                      {sortBy === 'chno_desc' && <ChevronDown className="w-3.5 h-3.5" />}
+                    </button>
+                  </th>
                   <th className="px-3 py-3">Output Channel</th>
                   <th className="px-3 py-3">Group / Source</th>
                   <th className="px-3 py-3">Mapped EPG Profile & Channel</th>

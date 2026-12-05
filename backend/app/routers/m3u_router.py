@@ -35,6 +35,7 @@ from ..m3u_service import (
     get_all_epg_catalog,
     get_combined_summary,
     refresh_m3u_source,
+    sort_m3u_channels_by_number,
 )
 from ..stalker_service import (
     StalkerClient,
@@ -377,11 +378,13 @@ def list_channels(
                 continue
         filtered.append(ch)
 
+    ordered = sort_m3u_channels_by_number(filtered)
+
     return {
         "total": len(all_ch),
-        "filtered": len(filtered),
+        "filtered": len(ordered),
         "groups": groups,
-        "channels": filtered,
+        "channels": ordered,
         "summary": get_combined_summary(),
     }
 

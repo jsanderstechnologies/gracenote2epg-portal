@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -70,12 +71,32 @@ def _empty_summary(xmltv_file: Path) -> Dict[str, Any]:
     }
 
 
+_CHNO_PARSE_RE = re.compile(r"^\s*(\d+)(?:[.\-](\d+))?(.*)$")
+
+
+def channel_number_sort_key(raw: Optional[str]) -> Tuple[int, int, int, str, str]:
+    """Natural numeric sort key for TV channel numbers (e.g. 2 < 2.1 < 2.2 < 2.10 < 5-1 < 10 < 206).
+
+    Unnumbered or non-numeric entries sort cleanly after numbered channels.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return (1, 0, 0, "", "")
+    m = _CHNO_PARSE_RE.match(text)
+    if m:
+        major = int(m.group(1))
+        minor = int(m.group(2)) if m.group(2) is not None else 0
+        suffix = (m.group(3) or "").strip().lower()
+        return (0, major, minor, suffix, text.lower())
+    return (1, 0, 0, text.lower(), text.lower())
+
+
 def _channel_sort_key(item: Dict[str, Any]):
-    num = item.get("channel_number") or ""
-    try:
-        return (0, float(num), item.get("primary_name", ""))
-    except ValueError:
-        return (1, 0.0, item.get("primary_name", ""))
+    return (
+        channel_number_sort_key(item.get("channel_number")),
+        (item.get("primary_name") or "").lower(),
+        item.get("channel_id") or "",
+    )
 
 
 def _load_or_build_xmltv_index(profile_id: str) -> Dict[str, Any]:
@@ -415,11 +436,11 @@ def _stations_from_guide_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 def _sort_stations(stations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     def _key(st: Dict[str, Any]):
-        num = st.get("channel_no") or ""
-        try:
-            return (0, float(num), st.get("call_sign", ""), st.get("station_id", ""))
-        except ValueError:
-            return (1, 0.0, st.get("call_sign", ""), st.get("station_id", ""))
+        return (
+            channel_number_sort_key(st.get("channel_no")),
+            (st.get("call_sign") or "").lower(),
+            st.get("station_id") or "",
+        )
 
     return sorted(stations, key=_key)
 

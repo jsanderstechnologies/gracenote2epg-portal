@@ -1876,6 +1876,126 @@ def test_ai_list_available_models(client, monkeypatch):
     assert l_ids == ["llama3.2:latest", "qwen2.5:7b"]
 
 
+def test_channels_ordered_naturally_by_channel_number(client):
+    """Verify natural channel number ordering (2 < 5.1 < 5.2 < 5.10 < 10 < 206 < unnumbered)
+    across /api/m3u/channels, /playlist.m3u, /xmltv/combined.xml, Xtream get_live_streams, and EPG channels.
+    """
+    epg_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="gracenote2epg">
+  <channel id="20600.gracenote2epg">
+    <display-name>206 ESPN</display-name>
+    <display-name>ESPN</display-name>
+    <display-name>206</display-name>
+  </channel>
+  <channel id="51000.gracenote2epg">
+    <display-name>5.10 KSUB10</display-name>
+    <display-name>KSUB10</display-name>
+    <display-name>5.10</display-name>
+  </channel>
+  <channel id="50200.gracenote2epg">
+    <display-name>5.2 KSUB2</display-name>
+    <display-name>KSUB2</display-name>
+    <display-name>5.2</display-name>
+  </channel>
+  <channel id="10000.gracenote2epg">
+    <display-name>10 KTEN</display-name>
+    <display-name>KTEN</display-name>
+    <display-name>10</display-name>
+  </channel>
+  <channel id="50100.gracenote2epg">
+    <display-name>5.1 KGTV</display-name>
+    <display-name>KGTV</display-name>
+    <display-name>5.1</display-name>
+  </channel>
+  <channel id="20000.gracenote2epg">
+    <display-name>2 KCBS</display-name>
+    <display-name>KCBS</display-name>
+    <display-name>2</display-name>
+  </channel>
+</tv>
+"""
+    profile_paths("default")["xmltv_file"].write_text(epg_xml, encoding="utf-8")
+
+    # 1. EPG Inspector channel list ordered naturally
+    epg_chs = client.get("/api/profiles/default/epg/channels").json()["channels"]
+    assert [c["channel_number"] for c in epg_chs] == ["2", "5.1", "5.2", "5.10", "10", "206"]
+
+    # Import M3U channels deliberately scrambled + an unnumbered unmapped channel
+    m3u = """#EXTM3U
+#EXTINF:-1 group-title="Mix",ESPN
+http://iptv.local/espn.ts
+#EXTINF:-1 group-title="Mix",Unnumbered Bonus
+http://iptv.local/bonus.ts
+#EXTINF:-1 group-title="Mix",KSUB10
+http://iptv.local/ksub10.ts
+#EXTINF:-1 group-title="Mix",KTEN
+http://iptv.local/kten.ts
+#EXTINF:-1 group-title="Mix",KSUB2
+http://iptv.local/ksub2.ts
+#EXTINF:-1 group-title="Mix",KGTV
+http://iptv.local/kgtv.ts
+#EXTINF:-1 group-title="Mix",KCBS
+http://iptv.local/kcbs.ts
+"""
+    res = client.post(
+        "/api/m3u/sources/paste",
+        json={"id": "order-src", "name": "Order Src", "content": m3u, "auto_match": True},
+    )
+    assert res.status_code == 201
+    assert res.json()["auto_match"]["matched"] == 6
+
+    # 2. /api/m3u/channels ordered by effective channel number (unnumbered last)
+    api_chs = client.get("/api/m3u/channels?source_id=order-src").json()["channels"]
+    assert [c["name"] for c in api_chs] == [
+        "KCBS",
+        "KGTV",
+        "KSUB2",
+        "KSUB10",
+        "KTEN",
+        "ESPN",
+        "Unnumbered Bonus",
+    ]
+
+    # 3. /playlist.m3u ordered by channel number
+    m3u_out = client.get("/playlist.m3u").text
+    extinfs = [line for line in m3u_out.splitlines() if line.startswith("#EXTINF:")]
+    assert [line.rsplit(",", 1)[-1] for line in extinfs] == [
+        "KCBS",
+        "KGTV",
+        "KSUB2",
+        "KSUB10",
+        "KTEN",
+        "ESPN",
+    ]
+
+    # 4. /xmltv/combined.xml <channel> elements ordered by channel number
+    import xml.etree.ElementTree as ET
+
+    xml_root = ET.fromstring(client.get("/xmltv/combined.xml").content)
+    xml_ids = [el.attrib["id"] for el in xml_root.findall("channel")]
+    assert xml_ids == [
+        "default.20000.gracenote2epg",
+        "default.50100.gracenote2epg",
+        "default.50200.gracenote2epg",
+        "default.51000.gracenote2epg",
+        "default.10000.gracenote2epg",
+        "default.20600.gracenote2epg",
+    ]
+
+    # 5. Xtream get_live_streams ordered by channel number with strictly increasing num
+    client.put(
+        "/api/xtream/config",
+        json={"enabled": True, "username": "u", "password": "p", "stream_mode": "redirect"},
+    )
+    streams = client.get(
+        "/player_api.php",
+        params={"username": "u", "password": "p", "action": "get_live_streams"},
+    ).json()
+    assert [s["name"] for s in streams] == ["KCBS", "KGTV", "KSUB2", "KSUB10", "KTEN", "ESPN"]
+    assert [s["num"] for s in streams] == [1, 2, 3, 4, 5, 6]
+    assert [s["custom_sid"] for s in streams] == ["2", "5.1", "5.2", "5.10", "10", "206"]
+
+
 
 
 

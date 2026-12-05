@@ -23,7 +23,7 @@ from .stalker_service import (
     invalidate_stalker_token,
     normalize_stalker_config,
 )
-from .xmltv_service import browse_xmltv_channels
+from .xmltv_service import browse_xmltv_channels, channel_number_sort_key
 
 SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 ATTR_RE = re.compile(r'([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s,]+))')
@@ -668,10 +668,51 @@ def combined_channel_id(profile_id: str, epg_channel_id: str) -> str:
 def _sort_m3u_output_channels(channels: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     def _key(ch: Dict[str, Any]):
         chno = (ch.get("custom_chno") or ch.get("tvg_chno") or "").strip()
-        try:
-            return (0, float(chno), ch.get("sort_order", 0), ch.get("id", 0))
-        except ValueError:
-            return (1, 0.0, ch.get("sort_order", 0), ch.get("id", 0))
+        return (
+            channel_number_sort_key(chno),
+            (ch.get("custom_name") or ch.get("name") or "").lower(),
+            ch.get("sort_order", 0),
+            ch.get("id", 0),
+        )
+
+    return sorted(channels, key=_key)
+
+
+def sort_m3u_channels_by_number(channels: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Order M3U channels naturally by effective output channel number.
+
+    Uses custom_chno > mapped EPG channel_number (when use_epg_channel_number is enabled) > tvg_chno.
+    Unnumbered channels appear after numbered channels ordered by display name and playlist order.
+    """
+    if not channels:
+        return []
+    db = get_db()
+    out_cfg = db.get_m3u_output_config()
+    epg_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    if out_cfg.get("use_epg_channel_number"):
+        ref_profiles = {
+            c["epg_profile_id"] for c in channels if c.get("epg_profile_id") and c.get("epg_channel_id")
+        }
+        if ref_profiles:
+            epg_map = _epg_meta_lookup(ref_profiles)
+
+    def _key(ch: Dict[str, Any]):
+        if (ch.get("custom_chno") or "").strip():
+            eff_chno = ch["custom_chno"].strip()
+        else:
+            pid = ch.get("epg_profile_id")
+            ecid = (ch.get("epg_channel_id") or "").strip()
+            epg_meta = epg_map.get((pid, ecid)) if (pid and ecid) else None
+            if out_cfg.get("use_epg_channel_number") and epg_meta and epg_meta.get("channel_number"):
+                eff_chno = str(epg_meta["channel_number"]).strip()
+            else:
+                eff_chno = (ch.get("tvg_chno") or "").strip()
+        return (
+            channel_number_sort_key(eff_chno),
+            (ch.get("custom_name") or ch.get("name") or "").lower(),
+            ch.get("sort_order", 0),
+            ch.get("id", 0),
+        )
 
     return sorted(channels, key=_key)
 
@@ -791,11 +832,11 @@ def resolve_output_channels() -> List[Dict[str, Any]]:
         resolved.append(item)
 
     def _sort_resolved(c: Dict[str, Any]):
-        chno = c.get("effective_chno") or ""
-        try:
-            return (0, float(chno), c.get("effective_name", "").lower(), c.get("id", 0))
-        except ValueError:
-            return (1, 0.0, c.get("effective_name", "").lower(), c.get("id", 0))
+        return (
+            channel_number_sort_key(c.get("effective_chno")),
+            c.get("effective_name", "").lower(),
+            c.get("id", 0),
+        )
 
     resolved.sort(key=_sort_resolved)
     return resolved
@@ -945,10 +986,21 @@ def generate_combined_xmltv(scope: str = "mapped") -> bytes:
         buf.write(b'<?xml version="1.0" encoding="UTF-8"?>\n')
         buf.write(b'<tv generator-info-name="gracenote2epg-portal-combined">\n')
 
+        def _elem_chno(elem: ET.Element) -> str:
+            dns = [(d.text or "").strip() for d in elem.findall("display-name") if (d.text or "").strip()]
+            for dn in dns:
+                if re.match(r"^\d+(?:[.\-]\d+)?$", dn):
+                    return dn
+            for dn in dns:
+                m_num = re.match(r"^(\d+(?:[.\-]\d+)?)\s+", dn)
+                if m_num:
+                    return m_num.group(1)
+            return ""
+
         if use_all:
             # Merge every profile that has an xmltv.xml
             profiles = db.list_profiles()
-            channel_chunks: List[bytes] = []
+            channel_chunks: List[Tuple[Any, bytes]] = []
             prog_chunks: List[bytes] = []
 
             for prof in profiles:
@@ -965,8 +1017,10 @@ def generate_combined_xmltv(scope: str = "mapped") -> bytes:
                             continue
                         if elem.tag == "channel":
                             orig_id = elem.attrib.get("id", "")
-                            elem.attrib["id"] = combined_channel_id(pid, orig_id)
-                            channel_chunks.append(ET.tostring(elem, encoding="utf-8"))
+                            new_id = combined_channel_id(pid, orig_id)
+                            elem.attrib["id"] = new_id
+                            skey = (channel_number_sort_key(_elem_chno(elem)), new_id.lower())
+                            channel_chunks.append((skey, ET.tostring(elem, encoding="utf-8")))
                             elem.clear()
                             if root is not None:
                                 root.clear()
@@ -980,7 +1034,8 @@ def generate_combined_xmltv(scope: str = "mapped") -> bytes:
                 except ET.ParseError:
                     continue
 
-            for chunk in channel_chunks:
+            channel_chunks.sort(key=lambda pair: pair[0])
+            for _, chunk in channel_chunks:
                 buf.write(b"  ")
                 buf.write(chunk)
                 buf.write(b"\n")
@@ -991,7 +1046,7 @@ def generate_combined_xmltv(scope: str = "mapped") -> bytes:
         else:
             # Collect unique (profile_id, epg_channel_id) pairs + preferred M3U display overrides
             wanted_by_profile: Dict[str, Dict[str, Dict[str, Any]]] = {}
-            for ch in _sort_m3u_output_channels(mapped_channels):
+            for ch in sort_m3u_channels_by_number(mapped_channels):
                 pid = ch["epg_profile_id"]
                 ecid = ch["epg_channel_id"]
                 wanted_by_profile.setdefault(pid, {}).setdefault(ecid, ch)
@@ -1024,6 +1079,13 @@ def generate_combined_xmltv(scope: str = "mapped") -> bytes:
 
                                 custom_name = (m3u_ch.get("custom_name") or "").strip()
                                 custom_chno = (m3u_ch.get("custom_chno") or "").strip()
+                                epg_chno = _elem_chno(elem)
+                                eff_chno = (
+                                    custom_chno
+                                    or (epg_chno if out_cfg.get("use_epg_channel_number") else "")
+                                    or (m3u_ch.get("tvg_chno") or "").strip()
+                                    or epg_chno
+                                )
                                 if custom_name:
                                     dn = ET.Element("display-name")
                                     dn.text = custom_name
@@ -1038,7 +1100,12 @@ def generate_combined_xmltv(scope: str = "mapped") -> bytes:
                                     ic.attrib["src"] = custom_logo
                                     elem.append(ic)
 
-                                channel_chunks.append(ET.tostring(elem, encoding="utf-8"))
+                                skey = (
+                                    channel_number_sort_key(eff_chno),
+                                    (custom_name or m3u_ch.get("name") or "").lower(),
+                                    new_id.lower(),
+                                )
+                                channel_chunks.append((skey, ET.tostring(elem, encoding="utf-8")))
                             elem.clear()
                             if root is not None:
                                 root.clear()
@@ -1053,7 +1120,8 @@ def generate_combined_xmltv(scope: str = "mapped") -> bytes:
                 except ET.ParseError:
                     continue
 
-            for chunk in channel_chunks:
+            channel_chunks.sort(key=lambda pair: pair[0])
+            for _, chunk in channel_chunks:
                 buf.write(b"  ")
                 buf.write(chunk)
                 buf.write(b"\n")
