@@ -764,10 +764,11 @@ http://iptv.example.local/live/random.ts
     assert r.json()["auto_match"]["matched"] == 2
     assert r.json()["auto_match"]["unmatched"] == 1
 
-    # Default output rules: only matched channels, using EPG channel numbers & EPG names
+    # Default output rules: only matched channels are enabled, using EPG channel numbers & EPG names
     summary = client.get("/api/m3u/summary").json()["summary"]
-    assert summary["enabled_channels_count"] == 3
+    assert summary["enabled_channels_count"] == 2
     assert summary["mapped_channels_count"] == 2
+    assert summary["unmapped_channels_count"] == 1
     assert summary["output_channels_count"] == 2
     assert summary["output_config"]["only_mapped_channels"] is True
 
@@ -797,7 +798,7 @@ http://iptv.example.local/live/random.ts
     assert ",5.1 KGTVDT" in m3u_primary
     assert ",206 ESPNHD" in m3u_primary
 
-    # Disabling only_mapped_channels brings back the unmapped channel
+    # Even with only_mapped_channels=False, unmapped channels remain disabled (not in output)
     upd2 = client.put(
         "/api/m3u/output-config",
         json={
@@ -810,9 +811,9 @@ http://iptv.example.local/live/random.ts
         },
     )
     assert upd2.status_code == 200
-    assert upd2.json()["summary"]["output_channels_count"] == 3
+    assert upd2.json()["summary"]["output_channels_count"] == 2
     m3u_all = client.get("/playlist.m3u").text
-    assert ",Random Unmatched Channel" in m3u_all
+    assert "Random Unmatched Channel" not in m3u_all
     assert ",KGTVDT" in m3u_all
     assert ",KGTVDT (ABC)" not in m3u_all
 
@@ -1204,13 +1205,13 @@ http://iptv.local/espn.ts
     assert sports_grp["enabled_count"] == 0
     assert sports_grp["enabled"] is False
 
-    # Re-enable "Sports" -> channels return to output
+    # Re-enable "Sports" -> mapped ESPN returns to output; unmapped ESPN2 stays disabled
     tog_on = client.post(
         "/api/m3u/groups/toggle",
         json={"groups": ["Sports"], "enabled": True, "source_id": "iptv-main"},
     )
     assert tog_on.status_code == 200
-    assert tog_on.json()["updated"] == 2
+    assert tog_on.json()["updated"] == 1
     assert ",ESPN" in client.get("/playlist.m3u").text
 
 
@@ -1994,6 +1995,91 @@ http://iptv.local/kcbs.ts
     assert [s["name"] for s in streams] == ["KCBS", "KGTV", "KSUB2", "KSUB10", "KTEN", "ESPN"]
     assert [s["num"] for s in streams] == [1, 2, 3, 4, 5, 6]
     assert [s["custom_sid"] for s in streams] == ["2", "5.1", "5.2", "5.10", "10", "206"]
+
+
+def test_channels_only_enabled_when_assigned_to_epg(client):
+    """Verify channels are strictly disabled unless assigned to an EPG, auto-enable on EPG assignment,
+    auto-disable on clear/profile deletion, and reject manual enable while unmapped.
+    """
+    assert client.post("/api/profiles", json={"id": "extra", "name": "Extra"}).status_code == 201
+    profile_paths("default")["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+    profile_paths("extra")["xmltv_file"].write_text(SAMPLE_XMLTV_SECOND, encoding="utf-8")
+
+    m3u = """#EXTM3U
+#EXTINF:-1 tvg-chno="5.1" group-title="Locals",KGTV HD
+http://iptv.local/kgtv.ts
+#EXTINF:-1 tvg-chno="206" group-title="Sports",ESPN HD
+http://iptv.local/espn.ts
+#EXTINF:-1 tvg-chno="999" group-title="Misc",Mystery Feed
+http://iptv.local/mystery.ts
+"""
+    # 1. Import without auto-match -> all unmapped channels start disabled, while groups stay active
+    r = client.post(
+        "/api/m3u/sources/paste",
+        json={"id": "epg-rule", "name": "EPG Rule", "content": m3u, "auto_match": False},
+    )
+    assert r.status_code == 201
+    chs = client.get("/api/m3u/channels?source_id=epg-rule").json()["channels"]
+    assert all(c["enabled"] is False for c in chs)
+    grps = client.get("/api/m3u/groups", params={"source_id": "epg-rule"}).json()["groups"]
+    assert all(g["enabled"] is True for g in grps)
+
+    kgtv = next(c for c in chs if "KGTV" in c["name"])
+    espn = next(c for c in chs if "ESPN" in c["name"])
+    mystery = next(c for c in chs if "Mystery" in c["name"])
+
+    # 2. Attempting to enable an unmapped channel directly returns 400 and stays disabled
+    bad_en = client.put(f"/api/m3u/channels/{mystery['id']}", json={"enabled": True})
+    assert bad_en.status_code == 400
+    assert "EPG" in bad_en.json()["detail"]
+
+    # 3. Bulk enable while all are unmapped enables 0 channels
+    bulk_none = client.post(
+        "/api/m3u/channels/bulk",
+        json={"channel_ids": [kgtv["id"], espn["id"], mystery["id"]], "enabled": True},
+    )
+    assert bulk_none.status_code == 200
+    assert bulk_none.json()["updated"] == 0
+
+    # 4. Auto-Match maps KGTV & ESPN and automatically enables them; Mystery stays disabled
+    am = client.post(
+        "/api/m3u/auto-match",
+        json={"source_id": "epg-rule", "profile_ids": ["default", "extra"], "match_by_number": True},
+    )
+    assert am.status_code == 200
+    assert am.json()["matched"] == 2
+    chs2 = {c["id"]: c for c in client.get("/api/m3u/channels?source_id=epg-rule").json()["channels"]}
+    assert chs2[kgtv["id"]]["enabled"] is True
+    assert chs2[espn["id"]]["enabled"] is True
+    assert chs2[mystery["id"]]["enabled"] is False
+
+    # 5. Mapped channel can still be manually toggled OFF and back ON
+    off = client.put(f"/api/m3u/channels/{kgtv['id']}", json={"enabled": False})
+    assert off.status_code == 200 and off.json()["channel"]["enabled"] is False
+    on = client.put(f"/api/m3u/channels/{kgtv['id']}", json={"enabled": True})
+    assert on.status_code == 200 and on.json()["channel"]["enabled"] is True
+
+    # 6. Clearing mapping automatically disables the channel; re-assigning EPG automatically re-enables it
+    clr = client.put(
+        f"/api/m3u/channels/{kgtv['id']}",
+        json={"epg_profile_id": None, "epg_channel_id": ""},
+    )
+    assert clr.status_code == 200
+    assert clr.json()["channel"]["enabled"] is False
+
+    assign = client.put(
+        f"/api/m3u/channels/{kgtv['id']}",
+        json={"epg_profile_id": "default", "epg_channel_id": "10101.gracenote2epg"},
+    )
+    assert assign.status_code == 200
+    assert assign.json()["channel"]["enabled"] is True
+
+    # 7. Deleting an EPG profile clears & disables channels linked to it
+    assert client.delete("/api/profiles/extra").status_code == 200
+    chs3 = {c["id"]: c for c in client.get("/api/m3u/channels?source_id=epg-rule").json()["channels"]}
+    assert chs3[espn["id"]]["epg_profile_id"] is None
+    assert chs3[espn["id"]]["enabled"] is False
+    assert chs3[kgtv["id"]]["enabled"] is True
 
 
 

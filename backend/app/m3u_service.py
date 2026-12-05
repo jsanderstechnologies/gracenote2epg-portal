@@ -518,11 +518,12 @@ def auto_match_m3u_channels(
 
     group_filter_set = {g.strip() for g in (groups or []) if g and g.strip()}
 
-    # Only scan enabled channels from enabled sources
+    # Scan all channels from enabled sources in enabled groups (unmapped channels start disabled
+    # until an EPG is assigned, so we filter by disabled_groups rather than channel.enabled).
     channels = db.list_m3u_channels(
         source_id=source_id,
         only_enabled_sources=True,
-        only_enabled_channels=True,
+        only_enabled_channels=False,
     )
     matched = 0
     already_mapped = 0
@@ -845,10 +846,14 @@ def resolve_output_channels() -> List[Dict[str, Any]]:
 def get_combined_summary() -> Dict[str, Any]:
     db = get_db()
     sources = db.list_m3u_sources()
-    enabled_channels = db.list_m3u_channels(only_enabled_sources=True, only_enabled_channels=True)
+    all_source_channels = db.list_m3u_channels(only_enabled_sources=True, only_enabled_channels=False)
+    enabled_channels = [c for c in all_source_channels if c["enabled"]]
     mapped_channels = [
         c for c in enabled_channels if c.get("epg_profile_id") and c.get("epg_channel_id")
     ]
+    unmapped_count = sum(
+        1 for c in all_source_channels if not (c.get("epg_profile_id") and c.get("epg_channel_id"))
+    )
     output_channels = resolve_output_channels()
     linked_profiles = sorted({c["epg_profile_id"] for c in mapped_channels if c.get("epg_profile_id")})
     return {
@@ -856,7 +861,7 @@ def get_combined_summary() -> Dict[str, Any]:
         "enabled_sources_count": sum(1 for s in sources if s["enabled"]),
         "enabled_channels_count": len(enabled_channels),
         "mapped_channels_count": len(mapped_channels),
-        "unmapped_channels_count": len(enabled_channels) - len(mapped_channels),
+        "unmapped_channels_count": unmapped_count,
         "output_channels_count": len(output_channels),
         "linked_profiles": linked_profiles,
         "output_config": db.get_m3u_output_config(),

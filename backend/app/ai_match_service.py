@@ -843,10 +843,12 @@ def ai_match_m3u_channels(
         }
     group_filter_set = {g.strip() for g in (groups or []) if g and g.strip()}
 
+    # Scan all channels in enabled sources & enabled groups (unmapped channels stay disabled
+    # until an EPG is assigned, so filter by disabled_groups rather than channel.enabled).
     raw_channels = db.list_m3u_channels(
         source_id=source_id,
         only_enabled_sources=True,
-        only_enabled_channels=True,
+        only_enabled_channels=False,
     )
 
     eligible: List[Dict[str, Any]] = []

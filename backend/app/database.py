@@ -109,7 +109,7 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     source_id TEXT NOT NULL,
                     channel_key TEXT NOT NULL,
-                    enabled INTEGER NOT NULL DEFAULT 1,
+                    enabled INTEGER NOT NULL DEFAULT 0,
                     sort_order INTEGER NOT NULL DEFAULT 0,
                     name TEXT NOT NULL DEFAULT '',
                     custom_name TEXT NOT NULL DEFAULT '',
@@ -151,6 +151,20 @@ class Database:
                 conn.execute(
                     "ALTER TABLE m3u_sources ADD COLUMN source_config TEXT NOT NULL DEFAULT '{}'"
                 )
+            # Enforce invariant: channels can only be enabled when assigned to an EPG
+            conn.execute(
+                """
+                UPDATE m3u_channels
+                SET enabled = 0
+                WHERE enabled = 1
+                  AND (
+                    epg_profile_id IS NULL
+                    OR TRIM(epg_profile_id) = ''
+                    OR epg_channel_id IS NULL
+                    OR TRIM(epg_channel_id) = ''
+                  )
+                """
+            )
             # Mark any orphaned 'running' rows from an abrupt container stop as failed
             conn.execute(
                 """
@@ -212,7 +226,16 @@ class Database:
         return self.get_profile(profile_id)
 
     def delete_profile(self, profile_id: str) -> bool:
+        now = utc_now_iso()
         with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE m3u_channels
+                SET enabled = 0, epg_profile_id = NULL, epg_channel_id = '', updated_at = ?
+                WHERE epg_profile_id = ?
+                """,
+                (now, profile_id),
+            )
             cur = conn.execute("DELETE FROM profiles WHERE id = ?", (profile_id,))
             return cur.rowcount > 0
 
@@ -537,6 +560,14 @@ class Database:
                             group_title = ?,
                             stream_url = ?,
                             extra_lines = ?,
+                            enabled = CASE
+                                WHEN epg_profile_id IS NOT NULL
+                                 AND TRIM(epg_profile_id) != ''
+                                 AND epg_channel_id IS NOT NULL
+                                 AND TRIM(epg_channel_id) != ''
+                                THEN enabled
+                                ELSE 0
+                            END,
                             updated_at = ?
                         WHERE source_id = ? AND channel_key = ?
                         """,
@@ -562,7 +593,11 @@ class Database:
                         or (ch.get("group_title") or "").strip()
                         or "Uncategorized"
                     )
-                    ch_enabled = bool(ch.get("enabled", True)) and (eff_group not in disabled_groups)
+                    has_epg = bool(
+                        (ch.get("epg_profile_id") or "").strip()
+                        and (ch.get("epg_channel_id") or "").strip()
+                    )
+                    ch_enabled = has_epg and bool(ch.get("enabled", True)) and (eff_group not in disabled_groups)
                     conn.execute(
                         """
                         INSERT INTO m3u_channels (
@@ -621,13 +656,26 @@ class Database:
             params.append(source_id)
 
         with self._conn() as conn:
+            src_rows = conn.execute(
+                "SELECT id, source_config FROM m3u_sources" + (" WHERE id = ?" if source_id else ""),
+                (source_id,) if source_id else (),
+            ).fetchall()
+            disabled_by_source: Dict[str, set[str]] = {}
+            for sr in src_rows:
+                try:
+                    scfg = json.loads(sr["source_config"] or "{}")
+                    dlist = scfg.get("disabled_groups") or [] if isinstance(scfg, dict) else []
+                except json.JSONDecodeError:
+                    dlist = []
+                disabled_by_source[sr["id"]] = {str(g).strip() for g in dlist if str(g).strip()}
+
             rows = conn.execute(
                 f"""
                 SELECT
                     COALESCE(NULLIF(TRIM(custom_group), ''), NULLIF(TRIM(group_title), ''), 'Uncategorized') AS grp,
                     COUNT(*) AS total_count,
                     SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS enabled_count,
-                    SUM(CASE WHEN enabled = 1 AND epg_profile_id IS NOT NULL AND epg_channel_id != '' THEN 1 ELSE 0 END) AS mapped_count,
+                    SUM(CASE WHEN epg_profile_id IS NOT NULL AND TRIM(epg_profile_id) != '' AND epg_channel_id IS NOT NULL AND TRIM(epg_channel_id) != '' THEN 1 ELSE 0 END) AS mapped_count,
                     GROUP_CONCAT(DISTINCT source_id) AS source_ids_csv
                 FROM m3u_channels
                 {where_sql}
@@ -643,14 +691,17 @@ class Database:
             en = int(r["enabled_count"] or 0)
             mp = int(r["mapped_count"] or 0)
             sids = sorted({s for s in (r["source_ids_csv"] or "").split(",") if s})
+            grp_name = r["grp"]
+            active_in_any = any(grp_name not in disabled_by_source.get(sid, set()) for sid in sids) if sids else (en > 0)
+            active_in_all = all(grp_name not in disabled_by_source.get(sid, set()) for sid in sids) if sids else (en > 0)
             out.append(
                 {
-                    "group": r["grp"],
+                    "group": grp_name,
                     "total_count": total,
                     "enabled_count": en,
                     "mapped_count": mp,
-                    "enabled": en > 0,
-                    "all_enabled": total > 0 and en == total,
+                    "enabled": active_in_any,
+                    "all_enabled": active_in_all,
                     "source_ids": sids,
                 }
             )
@@ -679,10 +730,16 @@ class Database:
                 chunk = clean_groups[i : i + chunk_size]
                 placeholders = ",".join("?" for _ in chunk)
 
+                epg_filter = (
+                    " AND epg_profile_id IS NOT NULL AND TRIM(epg_profile_id) != ''"
+                    " AND epg_channel_id IS NOT NULL AND TRIM(epg_channel_id) != ''"
+                    if enabled
+                    else ""
+                )
                 if source_id:
                     affected_sources.add(source_id)
                     cur = conn.execute(
-                        f"UPDATE m3u_channels SET enabled = ?, updated_at = ? WHERE source_id = ? AND {grp_expr} IN ({placeholders})",
+                        f"UPDATE m3u_channels SET enabled = ?, updated_at = ? WHERE source_id = ? AND {grp_expr} IN ({placeholders}){epg_filter}",
                         (1 if enabled else 0, now, source_id, *chunk),
                     )
                 else:
@@ -693,7 +750,7 @@ class Database:
                     for sr in src_rows:
                         affected_sources.add(sr["source_id"])
                     cur = conn.execute(
-                        f"UPDATE m3u_channels SET enabled = ?, updated_at = ? WHERE {grp_expr} IN ({placeholders})",
+                        f"UPDATE m3u_channels SET enabled = ?, updated_at = ? WHERE {grp_expr} IN ({placeholders}){epg_filter}",
                         (1 if enabled else 0, now, *chunk),
                     )
                 total_updated += cur.rowcount
@@ -780,32 +837,84 @@ class Database:
             "epg_channel_id",
             "sort_order",
         }
-        fields = []
-        values: List[Any] = []
-        for k, v in updates.items():
-            if k not in allowed:
-                continue
-            if k == "enabled":
-                fields.append("enabled = ?")
-                values.append(1 if v else 0)
-            elif k == "epg_profile_id":
-                fields.append("epg_profile_id = ?")
-                values.append(v if v else None)
-            else:
-                fields.append(f"{k} = ?")
-                values.append(v)
-
-        if not fields:
+        filtered_updates = {k: v for k, v in updates.items() if k in allowed}
+        if not filtered_updates:
             return self.get_m3u_channel(channel_id)
 
-        fields.append("updated_at = ?")
-        values.append(utc_now_iso())
-        values.append(channel_id)
-
         with self._conn() as conn:
-            cur = conn.execute(f"UPDATE m3u_channels SET {', '.join(fields)} WHERE id = ?", values)
-            if cur.rowcount == 0:
+            cur_row = conn.execute(
+                """
+                SELECT c.enabled, c.epg_profile_id, c.epg_channel_id, c.source_id,
+                       c.custom_group, c.group_title, s.source_config
+                FROM m3u_channels c
+                JOIN m3u_sources s ON s.id = c.source_id
+                WHERE c.id = ?
+                """,
+                (channel_id,),
+            ).fetchone()
+            if not cur_row:
                 return None
+
+            was_mapped = bool(
+                (cur_row["epg_profile_id"] or "").strip()
+                and (cur_row["epg_channel_id"] or "").strip()
+            )
+            eff_pid = (
+                filtered_updates["epg_profile_id"]
+                if "epg_profile_id" in filtered_updates
+                else cur_row["epg_profile_id"]
+            )
+            eff_ecid = (
+                filtered_updates["epg_channel_id"]
+                if "epg_channel_id" in filtered_updates
+                else cur_row["epg_channel_id"]
+            )
+            is_mapped = bool((eff_pid or "").strip() and (eff_ecid or "").strip())
+
+            # Enforce invariant: channels can only be enabled when assigned to an EPG
+            if not is_mapped:
+                filtered_updates["enabled"] = False
+            elif "enabled" not in filtered_updates and not was_mapped:
+                # Newly assigned an EPG -> automatically enable unless its group is disabled
+                eff_group = (
+                    (
+                        filtered_updates.get("custom_group")
+                        if "custom_group" in filtered_updates
+                        else cur_row["custom_group"]
+                    )
+                    or cur_row["group_title"]
+                    or "Uncategorized"
+                ).strip()
+                try:
+                    scfg = json.loads(cur_row["source_config"] or "{}")
+                    disabled_grps = {
+                        str(g).strip()
+                        for g in (scfg.get("disabled_groups") or [])
+                        if str(g).strip()
+                    } if isinstance(scfg, dict) else set()
+                except json.JSONDecodeError:
+                    disabled_grps = set()
+                if eff_group not in disabled_grps:
+                    filtered_updates["enabled"] = True
+
+            fields = []
+            values: List[Any] = []
+            for k, v in filtered_updates.items():
+                if k == "enabled":
+                    fields.append("enabled = ?")
+                    values.append(1 if v else 0)
+                elif k == "epg_profile_id":
+                    fields.append("epg_profile_id = ?")
+                    values.append(v if v else None)
+                else:
+                    fields.append(f"{k} = ?")
+                    values.append(v)
+
+            fields.append("updated_at = ?")
+            values.append(utc_now_iso())
+            values.append(channel_id)
+            conn.execute(f"UPDATE m3u_channels SET {', '.join(fields)} WHERE id = ?", values)
+
         return self.get_m3u_channel(channel_id)
 
     def get_m3u_channel(self, channel_id: int) -> Optional[Dict[str, Any]]:
@@ -833,9 +942,13 @@ class Database:
     def bulk_update_m3u_channels(self, channel_ids: List[int], updates: Dict[str, Any]) -> int:
         if not channel_ids:
             return 0
+        enabling_only = updates == {"enabled": True}
         count = 0
         for cid in channel_ids:
-            if self.update_m3u_channel(cid, updates) is not None:
+            updated = self.update_m3u_channel(cid, updates)
+            if updated is not None:
+                if enabling_only and not updated["enabled"]:
+                    continue
                 count += 1
         return count
 

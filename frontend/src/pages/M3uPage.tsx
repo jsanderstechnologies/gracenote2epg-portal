@@ -589,6 +589,11 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
   };
 
   const handleToggleChannel = async (ch: M3uChannel) => {
+    const isMapped = Boolean(ch.epg_profile_id && ch.epg_channel_id);
+    if (!ch.enabled && !isMapped) {
+      notify('info', 'Assign an EPG channel first to enable this channel.');
+      return;
+    }
     try {
       const res = await api.updateM3uChannel(ch.id, { enabled: !ch.enabled });
       setChannels((prev) => prev.map((c) => (c.id === ch.id ? res.channel : c)));
@@ -1533,9 +1538,10 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                 <button
                   onClick={() => handleBulkAction('enable')}
                   disabled={busy || channels.length === 0}
+                  title="Enable all visible channels that have an EPG assigned"
                   className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
                 >
-                  Enable All Visible
+                  Enable Visible Mapped
                 </button>
                 <button
                   onClick={() => handleBulkAction('disable')}
@@ -1619,8 +1625,16 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                         <input
                           type="checkbox"
                           checked={ch.enabled}
+                          disabled={!isMapped}
+                          title={
+                            isMapped
+                              ? ch.enabled
+                                ? 'Disable channel'
+                                : 'Enable channel'
+                              : 'Assign an EPG channel first to enable'
+                          }
                           onChange={() => handleToggleChannel(ch)}
-                          className="rounded border-slate-600 bg-slate-900 text-sky-500 cursor-pointer"
+                          className="rounded border-slate-600 bg-slate-900 text-sky-500 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
                         />
                       </td>
                       <td className="px-3 py-2.5 font-mono text-sky-300 font-semibold">

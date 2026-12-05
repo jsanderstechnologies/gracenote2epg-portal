@@ -392,12 +392,25 @@ def list_channels(
 @api_router.put("/channels/{channel_id}")
 def update_channel(channel_id: int, payload: M3uChannelUpdateRequest):
     updates = payload.model_dump(exclude_unset=True)
+    db = get_db()
+    existing = db.get_m3u_channel(channel_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"Channel {channel_id} not found")
     # Validate profile exists if setting epg_profile_id
     pid = updates.get("epg_profile_id")
     if pid:
-        if not get_db().get_profile(pid):
+        if not db.get_profile(pid):
             raise HTTPException(status_code=400, detail=f"EPG profile '{pid}' not found")
-    updated = get_db().update_m3u_channel(channel_id, updates)
+    # Reject explicit attempt to enable a channel without an EPG assignment
+    if updates.get("enabled") is True:
+        eff_pid = updates["epg_profile_id"] if "epg_profile_id" in updates else existing.get("epg_profile_id")
+        eff_ecid = updates["epg_channel_id"] if "epg_channel_id" in updates else existing.get("epg_channel_id")
+        if not ((eff_pid or "").strip() and (eff_ecid or "").strip()):
+            raise HTTPException(
+                status_code=400,
+                detail="Channel can only be enabled when assigned to an EPG.",
+            )
+    updated = db.update_m3u_channel(channel_id, updates)
     if not updated:
         raise HTTPException(status_code=404, detail=f"Channel {channel_id} not found")
     return {"channel": updated, "summary": get_combined_summary()}
