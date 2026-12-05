@@ -15,18 +15,22 @@ import requests
 from .channel_aliases import (
     CANONICAL_TO_TOKENS,
     COUNTRY_PREFIX_RE,
+    GENERIC_AFFILIATE_TOKENS,
     NOISE_WORDS_RE,
     canonical_keys_for_text,
     clean_channel_name,
     detect_feed_preferences,
+    extract_acronym,
     extract_embedded_callsigns,
     is_epg_hd_feed,
     is_epg_west_feed,
+    significant_words,
 )
 from .database import get_db
 from .m3u_service import (
     _callsign_variants,
     _norm_chno,
+    auto_match_single_channel,
     extract_logo_asset_id,
     extract_logo_hint,
     extract_tvg_id_parts,
@@ -712,12 +716,12 @@ def _build_epg_entries(profile_ids: List[str]) -> List[Dict[str, Any]]:
     return entries
 
 
-def _shortlist_candidates(
+def _score_candidates(
     m3u_ch: Dict[str, Any],
     epg_entries: List[Dict[str, Any]],
     limit: int = 18,
-) -> List[Dict[str, Any]]:
-    """Rank EPG entries using ALL available playlist & EPG fields + 150+ TV aliases."""
+) -> List[Tuple[float, Dict[str, Any]]]:
+    """Score & rank EPG entries using ALL available playlist & EPG fields + 170+ DirecTV/Gracenote aliases."""
     raw_name = (m3u_ch.get("custom_name") or m3u_ch.get("name") or "").strip()
     orig_name = (m3u_ch.get("name") or "").strip()
     tvg_name = (m3u_ch.get("tvg_name") or "").strip()
@@ -729,14 +733,19 @@ def _shortlist_candidates(
     tid_tokens, tid_chno = extract_tvg_id_parts(tvg_id)
     chno = _norm_chno(m3u_ch.get("custom_chno") or m3u_ch.get("tvg_chno") or tid_chno or "")
 
-    # Gather callsign tokens + canonical alias keys across ALL text fields
+    # Gather callsign tokens + canonical alias keys + acronyms across ALL text fields
     ch_cs_tokens: set[str] = set()
     ch_canonical: set[str] = set()
+    ch_acronyms: set[str] = set()
     for field_val in (raw_name, orig_name, tvg_name, tvg_id, logo_hint):
         if not field_val:
             continue
         ch_cs_tokens.update(_callsign_variants(field_val))
         ch_canonical.update(canonical_keys_for_text(field_val))
+        acr = extract_acronym(field_val)
+        if acr:
+            ch_acronyms.add(acr)
+            ch_cs_tokens.add(acr)
         for cs in extract_embedded_callsigns(field_val):
             ch_cs_tokens.add(cs.lower())
         for paren in re.findall(r"[\(\[]([^\)\]]+)[\)\]]", field_val):
@@ -751,6 +760,9 @@ def _shortlist_candidates(
     ch_networks = (ch_words | group_words) & NETWORK_HINTS
     clean_name_low = clean_channel_name(f"{raw_name} {tvg_name}".strip()).lower()
     tid_token_set = set(tid_tokens)
+
+    # Extract embedded channel number inside the display name (e.g. "ABC 10 Wichita" -> "10")
+    embedded_nums = set(re.findall(r"\b(\d{1,3})\b", clean_channel_name(raw_name)))
 
     wants_west, wants_east, wants_hd = detect_feed_preferences(f"{raw_name} {tvg_name} {eff_group}")
 
@@ -768,7 +780,7 @@ def _shortlist_candidates(
         if ch_canonical and (ch_canonical & e["canonical_keys"]):
             score += 1.8
 
-        # 1. Callsign token overlap across name, tvg_name, tvg_id, logo_hint
+        # 1. Callsign / acronym token overlap across name, tvg_name, tvg_id, logo_hint
         common_cs = ch_cs_tokens & e["cs_tokens"]
         if common_cs:
             max_len = max(len(t) for t in common_cs)
@@ -778,8 +790,13 @@ def _shortlist_candidates(
                 score += 0.65
 
         # 2. Known network/affiliate match (ABC, CBS, ESPN, HBO, etc.)
-        if ch_networks and (ch_networks & e["words"]):
+        net_hit = bool(ch_networks and (ch_networks & e["words"]))
+        if net_hit:
             score += 0.65
+            # Extra boost when local affiliate + major channel number match (e.g. "ABC 10" <-> "10.1 KAKE ABC")
+            epg_major = (e["norm_chno"].split(".")[0] if e["norm_chno"] else "")
+            if epg_major and epg_major in embedded_nums:
+                score += 0.75
 
         # 3. General word overlap (includes sample_shows & display_names!)
         if ch_words and e["words"]:
@@ -814,7 +831,16 @@ def _shortlist_candidates(
             scored.append((score, e))
 
     scored.sort(key=lambda item: item[0], reverse=True)
-    return [item[1] for item in scored[:limit]]
+    return scored[:limit]
+
+
+def _shortlist_candidates(
+    m3u_ch: Dict[str, Any],
+    epg_entries: List[Dict[str, Any]],
+    limit: int = 18,
+) -> List[Dict[str, Any]]:
+    """Rank EPG entries using ALL available playlist & EPG fields + 170+ DirecTV/Gracenote aliases."""
+    return [item[1] for item in _score_candidates(m3u_ch, epg_entries, limit=limit)]
 
 
 SYSTEM_PROMPT = """You are an expert TV / IPTV EPG channel matcher.
@@ -829,6 +855,7 @@ Rules:
 2. Pay close attention to:
    - Exact `station_id` or Gracenote `logo_hint` (`s12345`) matches
    - Callsigns & parenthesized tags (e.g., KAKE, WRDW, WCBS, KGTV, ESPNHD, HBOE, TBSW)
+   - Gracenote / DirecTV abbreviated callsigns (e.g., FNCHD/FOXNC = Fox News, FBNHD = Fox Business, DSCHD = Discovery, APLHD = Animal Planet, TOONHD = Cartoon Network, CMDYHD = Comedy Central, NWSNTN = NewsNation, PWITHSHO = Paramount+ with Showtime, WEATHHD = Weather Channel, MTRTRD = MotorTrend, HALLMM = Hallmark Mystery, STRZHD = Starz, MAXHD = Cinemax, NGCHD = Nat Geo, FDSW/BSW = FanDuel/Bally Sports)
    - Network affiliates, cities, and EPG `profile` zipcodes / `sample_shows` (e.g., "ABC 10 Wichita" -> "KAKE (ABC)" airing "KAKE News")
    - Common channel aliases (e.g., FS1 = Fox Sports 1, TCM = Turner Classic Movies, HMM = Hallmark Mystery, ID = Investigation Discovery, FBN = Fox Business)
    - Genre/category agreement (`group` vs `categories` / `sample_shows`) and East vs West feeds
@@ -1201,3 +1228,249 @@ def apply_ai_matches(matches: List[Dict[str, Any]]) -> int:
         if db.update_m3u_channel(cid, {"epg_profile_id": pid, "epg_channel_id": ecid}):
             applied += 1
     return applied
+
+
+def _ai_is_configured(cfg: Dict[str, Any]) -> bool:
+    prov = cfg.get("provider", "gemini")
+    if prov == "openai_compatible":
+        return bool((cfg.get("base_url") or "").strip())
+    return bool((cfg.get("api_key") or "").strip())
+
+
+def deep_match_single_channel(
+    channel_id: int,
+    profile_ids: Optional[List[str]] = None,
+    use_ai: bool = True,
+    apply_and_enable: bool = True,
+) -> Dict[str, Any]:
+    """Run a thorough 3-stage deep EPG search for one channel and optionally apply & enable it.
+
+    Stage 1: Exact station ID, logo asset ID, embedded callsign, 170+ DirecTV/Gracenote aliases.
+    Stage 2: Deep local multi-field search (acronyms, affiliate+city/number, programme titles, fuzzy).
+    Stage 3: Live AI fallback (Grok / Gemini / OpenAI / Ollama) across top-25 ranked candidates.
+    Stage 4: If still unconfirmed, return top-8 ranked suggestions for 1-click picker selection.
+    """
+    db = get_db()
+    ch = db.get_m3u_channel(channel_id)
+    if not ch:
+        raise ValueError(f"Channel {channel_id} not found")
+
+    all_profiles = [p["id"] for p in db.list_profiles()]
+    target_profiles = [pid for pid in (profile_ids or all_profiles) if pid in all_profiles]
+
+    def _finish_matched(
+        pid: str,
+        ecid: str,
+        method: str,
+        confidence: float,
+        reason: str,
+        ai_provider: str = "",
+        ai_model: str = "",
+    ) -> Dict[str, Any]:
+        updated = ch
+        if apply_and_enable:
+            updated = (
+                db.update_m3u_channel(
+                    channel_id,
+                    {"epg_profile_id": pid, "epg_channel_id": ecid, "enabled": True},
+                )
+                or ch
+            )
+        return {
+            "matched": True,
+            "match_method": method,
+            "match_confidence": round(confidence, 2),
+            "match_reason": reason,
+            "ai_provider": ai_provider,
+            "ai_model": ai_model,
+            "ai_attempted": method == "ai",
+            "ai_error": "",
+            "channel": updated,
+            "candidates": [],
+        }
+
+    # --- Stage 1: Fast exact & 170+ Gracenote/DirecTV alias match ---
+    fast = auto_match_single_channel(channel_id, profile_ids=target_profiles, match_by_number=True)
+    if fast:
+        return _finish_matched(
+            fast[0],
+            fast[1],
+            method="exact_alias",
+            confidence=0.98,
+            reason="Exact callsign / Gracenote DirecTV alias match",
+        )
+
+    # --- Stage 2: Deep local multi-field search across ALL EPG profiles ---
+    epg_entries = _build_epg_entries(target_profiles)
+    if not epg_entries:
+        return {
+            "matched": False,
+            "match_method": "none",
+            "match_confidence": 0.0,
+            "match_reason": "No EPG channels available yet. Run a Gracenote grab first.",
+            "ai_provider": "",
+            "ai_model": "",
+            "ai_attempted": False,
+            "ai_error": "",
+            "channel": ch,
+            "candidates": [],
+        }
+
+    scored = _score_candidates(ch, epg_entries, limit=25)
+    top_candidates_ui = [
+        {
+            "epg_profile_id": e["profile_id"],
+            "epg_channel_id": e["channel_id"],
+            "channel_number": e["channel_number"],
+            "call_sign": e["call_sign"],
+            "display": e["display"],
+            "label": e["label"],
+            "affiliate": e["affiliate"],
+            "sample_titles": e["llm_candidate"].get("sample_shows") or [],
+            "score": round(sc, 2),
+        }
+        for sc, e in scored[:8]
+    ]
+
+    if scored:
+        top_score, top_entry = scored[0]
+        second_score = scored[1][0] if len(scored) > 1 else 0.0
+        raw_name = (ch.get("custom_name") or ch.get("name") or "").strip()
+        ch_nums = {w for w in significant_words(raw_name) if any(c.isdigit() for c in w)}
+        epg_nums = {
+            w
+            for w in significant_words(f"{top_entry['call_sign']} {top_entry['display']}")
+            if any(c.isdigit() for c in w)
+        }
+        nums_compatible = (not ch_nums and not epg_nums) or (ch_nums == epg_nums)
+
+        # High-confidence acronym exact callsign match (e.g. "Fox News Channel" -> "fnc" in FNCHD)
+        acr = extract_acronym(raw_name)
+        if (
+            acr
+            and len(acr) >= 3
+            and acr not in GENERIC_AFFILIATE_TOKENS
+            and acr in top_entry["cs_tokens"]
+            and nums_compatible
+        ):
+            return _finish_matched(
+                top_entry["profile_id"],
+                top_entry["channel_id"],
+                method="deep_local",
+                confidence=0.92,
+                reason=f"Acronym '{acr.upper()}' matched {top_entry['call_sign'] or top_entry['display']}",
+            )
+
+        # Unambiguous deep multi-field local score (strong score + clear margin + digit parity)
+        if top_score >= 1.75 and (top_score - second_score) >= 0.35 and nums_compatible:
+            return _finish_matched(
+                top_entry["profile_id"],
+                top_entry["channel_id"],
+                method="deep_local",
+                confidence=min(0.95, round(0.75 + (top_score - 1.5) * 0.15, 2)),
+                reason=f"Deep multi-field local match ({top_entry['call_sign'] or top_entry['display']})",
+            )
+
+    # --- Stage 3: Live AI Deep Fallback (Grok / Gemini / OpenAI / Ollama) ---
+    cfg = db.get_ai_match_config(include_secret=True)
+    ai_attempted = False
+    ai_error = ""
+    if use_ai and _ai_is_configured(cfg):
+        ai_attempted = True
+        use_shared_catalog = len(epg_entries) <= 120
+        candidates_for_ai = (
+            [e["llm_candidate"] for e in epg_entries]
+            if use_shared_catalog
+            else [e["llm_candidate"] for _, e in scored[:25]]
+        )
+        # If local scoring found 0 candidates on a huge catalog, still send top 25 EPG entries
+        if not candidates_for_ai:
+            candidates_for_ai = [e["llm_candidate"] for e in epg_entries[:25]]
+
+        eff_group = (
+            (ch.get("custom_group") or "").strip()
+            or (ch.get("group_title") or "").strip()
+            or "Uncategorized"
+        )
+        orig_name = (ch.get("name") or "").strip()
+        custom_name = (ch.get("custom_name") or "").strip()
+        tvg_name = (ch.get("tvg_name") or "").strip()
+        tvg_id = (ch.get("tvg_id") or "").strip()
+        chno = (ch.get("custom_chno") or ch.get("tvg_chno") or "").strip()
+        logo_hint = extract_logo_hint(ch.get("custom_logo") or ch.get("tvg_logo") or "")
+
+        item: Dict[str, Any] = {
+            "channel_id": ch["id"],
+            "name": custom_name or orig_name,
+            "group": eff_group,
+        }
+        if custom_name and orig_name and custom_name.lower() != orig_name.lower():
+            item["orig_name"] = orig_name
+        if tvg_name and tvg_name.lower() != (custom_name or orig_name).lower():
+            item["tvg_name"] = tvg_name
+        if tvg_id:
+            item["tvg_id"] = tvg_id
+        if chno:
+            item["chno"] = chno
+        if logo_hint:
+            item["logo_hint"] = logo_hint
+
+        prompt_obj: Dict[str, Any] = {"channels": [item]}
+        if use_shared_catalog:
+            prompt_obj["epg_catalog"] = candidates_for_ai
+        else:
+            item["candidates"] = candidates_for_ai
+
+        allowed_keys = {c["epg_key"] for c in candidates_for_ai}
+        epg_by_key = {e["epg_key"]: e for e in epg_entries}
+        threshold = float(cfg.get("min_confidence", 0.75))
+
+        try:
+            llm_resp = _call_llm_json(
+                cfg,
+                system_prompt=SYSTEM_PROMPT,
+                user_prompt=json.dumps(prompt_obj, ensure_ascii=False),
+                timeout=35,
+            )
+            raw_matches = llm_resp.get("matches")
+            if isinstance(raw_matches, list):
+                for m in raw_matches:
+                    if not isinstance(m, dict):
+                        continue
+                    epg_key = str(m.get("epg_key") or "").strip()
+                    try:
+                        conf = float(m.get("confidence", 0.0))
+                    except (TypeError, ValueError):
+                        conf = 0.0
+                    if epg_key in allowed_keys and epg_key in epg_by_key and conf >= threshold:
+                        epg_meta = epg_by_key[epg_key]
+                        reason = str(m.get("reason") or "").strip()[:160] or "AI deep match"
+                        return _finish_matched(
+                            epg_meta["profile_id"],
+                            epg_meta["channel_id"],
+                            method="ai",
+                            confidence=conf,
+                            reason=reason,
+                            ai_provider=cfg["provider"],
+                            ai_model=cfg["model"],
+                        )
+        except Exception as exc:
+            ai_error = str(exc)[:220]
+
+    # --- Stage 4: Not certain enough -> return ranked suggestions for 1-click picker ---
+    return {
+        "matched": False,
+        "match_method": "none",
+        "match_confidence": 0.0,
+        "match_reason": (
+            f"No automatic match found (AI note: {ai_error})"
+            if ai_error
+            else "No confident automatic EPG match found — pick from top suggestions below."
+        ),
+        "ai_provider": cfg.get("provider", "") if ai_attempted else "",
+        "ai_model": cfg.get("model", "") if ai_attempted else "",
+        "ai_attempted": ai_attempted,
+        "ai_error": ai_error,
+        "channel": ch,
+        "candidates": top_candidates_ui,
+    }

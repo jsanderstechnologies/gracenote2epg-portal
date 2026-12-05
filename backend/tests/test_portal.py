@@ -2295,6 +2295,122 @@ http://iptv.local/rand_abc.ts
     assert top_fnc[0]["channel_id"] == "1001.gracenote2epg"
 
 
+def test_deep_match_single_channel_directv_and_ai_fallback(client, monkeypatch):
+    """Verify 3-stage Deep EPG Search on channel enable: DirecTV callsigns, deep local acronym,
+    live Grok AI fallback, and Stage-4 ranked suggestions when no confident match exists.
+    """
+    directv_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="gracenote2epg">
+  <channel id="54500.gracenote2epg"><display-name>545 PWITHSHO</display-name><display-name>PWITHSHO</display-name><display-name>545</display-name></channel>
+  <channel id="30700.gracenote2epg"><display-name>307 NWSNTNHD</display-name><display-name>NWSNTNHD</display-name><display-name>307</display-name></channel>
+  <channel id="70100.gracenote2epg"><display-name>701 QZXHD</display-name><display-name>QZXHD</display-name><display-name>701</display-name></channel>
+  <channel id="10100.gracenote2epg">
+    <display-name>10.1 KAKEDT</display-name>
+    <display-name>ABC</display-name>
+    <display-name>KAKEDT</display-name>
+    <display-name>10.1</display-name>
+  </channel>
+  <programme start="20261202200000 +0000" stop="20261202210000 +0000" channel="10100.gracenote2epg">
+    <title>Wichita Evening News</title>
+  </programme>
+</tv>
+"""
+    profile_paths("default")["xmltv_file"].write_text(directv_xml, encoding="utf-8")
+
+    m3u = """#EXTM3U
+#EXTINF:-1 group-title="Movies",US: Paramount+ with Showtime HD
+http://iptv.local/sho.ts
+#EXTINF:-1 group-title="News",US: NewsNation FHD
+http://iptv.local/newsnation.ts
+#EXTINF:-1 group-title="Specialty",US: Quantum Zebra Xtreme
+http://iptv.local/qzx.ts
+#EXTINF:-1 group-title="Locals",US: Wichita Local Ten Feed
+http://iptv.local/wichita.ts
+#EXTINF:-1 group-title="Misc",Unrelated Mystery Stream
+http://iptv.local/mystery.ts
+"""
+    add = client.post(
+        "/api/m3u/sources/paste",
+        json={"id": "dtv-deep", "name": "DirecTV Deep", "content": m3u, "auto_match": False},
+    )
+    assert add.status_code == 201
+    chs = {c["name"]: c for c in client.get("/api/m3u/channels?source_id=dtv-deep").json()["channels"]}
+
+    # Stage 1: DirecTV callsigns (PWITHSHO, NWSNTNHD)
+    r_sho = client.post(f"/api/m3u/channels/{chs['US: Paramount+ with Showtime HD']['id']}/deep-match")
+    assert r_sho.status_code == 200
+    assert r_sho.json()["matched"] is True
+    assert r_sho.json()["match_method"] == "exact_alias"
+    assert r_sho.json()["channel"]["epg_channel_id"] == "54500.gracenote2epg"
+    assert r_sho.json()["channel"]["enabled"] is True
+
+    r_nn = client.post(f"/api/m3u/channels/{chs['US: NewsNation FHD']['id']}/deep-match")
+    assert r_nn.status_code == 200
+    assert r_nn.json()["matched"] is True
+    assert r_nn.json()["channel"]["epg_channel_id"] == "30700.gracenote2epg"
+
+    # Stage 2: Deep local acronym match ("Quantum Zebra Xtreme" -> "QZX" in QZXHD)
+    r_qzx = client.post(f"/api/m3u/channels/{chs['US: Quantum Zebra Xtreme']['id']}/deep-match")
+    assert r_qzx.status_code == 200
+    assert r_qzx.json()["matched"] is True
+    assert r_qzx.json()["match_method"] == "deep_local"
+    assert r_qzx.json()["channel"]["epg_channel_id"] == "70100.gracenote2epg"
+    assert r_qzx.json()["channel"]["enabled"] is True
+
+    # Stage 3: Live Grok AI fallback for tricky local channel + Stage 4 fallback for unmatchable channel
+    client.put(
+        "/api/m3u/ai-config",
+        json={"provider": "grok", "api_key": "xai-DeepTestKey1234", "model": "grok-3-mini"},
+    )
+    wichita_ch = chs["US: Wichita Local Ten Feed"]
+    mystery_ch = chs["Unrelated Mystery Stream"]
+
+    class FakeResp:
+        def __init__(self, payload: dict):
+            self.status_code = 200
+            self.text = json.dumps(payload)
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def fake_post(url, params=None, headers=None, json=None, timeout=None):
+        assert url == "https://api.x.ai/v1/chat/completions"
+        user_txt = json["messages"][1]["content"]
+        if "Wichita Local Ten Feed" in user_txt:
+            out = {
+                "matches": [
+                    {
+                        "channel_id": wichita_ch["id"],
+                        "epg_key": "default::10100.gracenote2epg",
+                        "confidence": 0.93,
+                        "reason": "Wichita Evening News on KAKE 10.1",
+                    }
+                ]
+            }
+        else:
+            out = {"matches": []}
+        return FakeResp({"choices": [{"message": {"content": __import__("json").dumps(out)}}]})
+
+    monkeypatch.setattr("app.ai_match_service.requests.post", fake_post)
+
+    r_ai = client.post(f"/api/m3u/channels/{wichita_ch['id']}/deep-match")
+    assert r_ai.status_code == 200
+    assert r_ai.json()["matched"] is True
+    assert r_ai.json()["match_method"] == "ai"
+    assert r_ai.json()["ai_provider"] == "grok"
+    assert r_ai.json()["channel"]["epg_channel_id"] == "10100.gracenote2epg"
+    assert r_ai.json()["channel"]["enabled"] is True
+
+    # Stage 4: Unmatchable channel stays disabled and returns structured non-error response
+    r_none = client.post(f"/api/m3u/channels/{mystery_ch['id']}/deep-match")
+    assert r_none.status_code == 200
+    assert r_none.json()["matched"] is False
+    assert r_none.json()["ai_attempted"] is True
+    assert r_none.json()["channel"]["enabled"] is False
+    assert isinstance(r_none.json()["candidates"], list)
+
+
 
 
 

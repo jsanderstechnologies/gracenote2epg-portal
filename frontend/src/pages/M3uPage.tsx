@@ -33,6 +33,7 @@ import { api, copyToClipboard, formatDateTime } from '../api/client';
 import { AiMatchPanel } from '../components/AiMatchPanel';
 import { XtreamCard } from '../components/XtreamCard';
 import type {
+  DeepMatchCandidate,
   EpgCatalogProfile,
   EpgChannel,
   M3uChannel,
@@ -196,6 +197,8 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
   const [mappingTarget, setMappingTarget] = useState<M3uChannel | null>(null);
   const [pickerProfileId, setPickerProfileId] = useState('');
   const [pickerQuery, setPickerQuery] = useState('');
+  const [deepSuggestions, setDeepSuggestions] = useState<DeepMatchCandidate[]>([]);
+  const [enablingChannelId, setEnablingChannelId] = useState<number | null>(null);
 
   // Channel stream probe state
   const [testingChannelId, setTestingChannelId] = useState<number | null>(null);
@@ -596,25 +599,58 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
   const handleToggleChannel = async (ch: M3uChannel) => {
     const isMapped = Boolean(ch.epg_profile_id && ch.epg_channel_id);
     const nextEnabled = !ch.enabled;
+
+    // When enabling an unmapped channel, run full 3-stage Deep EPG Search
+    // (DirecTV/Gracenote aliases -> deep local multi-field -> configured AI fallback)
+    if (nextEnabled && !isMapped) {
+      setEnablingChannelId(ch.id);
+      try {
+        const profilesToUse =
+          selectedProfiles.length > 0
+            ? selectedProfiles
+            : catalog.filter((p) => p.channel_count > 0).map((p) => p.profile_id);
+        const res = await api.deepMatchM3uChannel(ch.id, {
+          profile_ids: profilesToUse.length > 0 ? profilesToUse : undefined,
+          use_ai: true,
+          apply_and_enable: true,
+        });
+        setChannels((prev) => prev.map((c) => (c.id === ch.id ? res.channel : c)));
+        setSummary(res.summary);
+        if (res.matched && res.channel.epg_profile_id) {
+          const chLabel = res.channel.custom_name || res.channel.name;
+          const methodTag =
+            res.match_method === 'ai'
+              ? `Deep AI (${res.ai_provider || 'AI'} · ${Math.round(res.match_confidence * 100)}%)`
+              : res.match_method === 'deep_local'
+              ? 'Deep local search'
+              : 'Auto-matched';
+          notify(
+            'success',
+            `${methodTag} & enabled "${chLabel}" → ${res.channel.epg_profile_id}${
+              res.match_reason ? ` (${res.match_reason})` : ''
+            }`
+          );
+        } else {
+          notify(
+            'info',
+            res.match_reason ||
+              `No automatic EPG match found for "${ch.custom_name || ch.name}" — pick an EPG channel to enable it`
+          );
+          openEpgPicker(ch, res.candidates || []);
+        }
+      } catch (err) {
+        notify('error', err instanceof Error ? err.message : 'Deep EPG match failed');
+      } finally {
+        setEnablingChannelId(null);
+      }
+      return;
+    }
+
     try {
       const res = await api.updateM3uChannel(ch.id, { enabled: nextEnabled });
       setChannels((prev) => prev.map((c) => (c.id === ch.id ? res.channel : c)));
       setSummary(res.summary);
-      if (res.auto_matched && res.channel.epg_profile_id) {
-        notify(
-          'success',
-          `Auto-matched & enabled "${res.channel.custom_name || res.channel.name}" → ${res.channel.epg_profile_id}`
-        );
-      }
     } catch (err) {
-      if (nextEnabled && !isMapped) {
-        notify(
-          'info',
-          `No automatic EPG match found for "${ch.custom_name || ch.name}" — pick an EPG channel to enable it`
-        );
-        openEpgPicker(ch);
-        return;
-      }
       notify('error', err instanceof Error ? err.message : 'Update failed');
     }
   };
@@ -657,10 +693,12 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
     }
   };
 
-  const openEpgPicker = (ch: M3uChannel) => {
+  const openEpgPicker = (ch: M3uChannel, suggested: DeepMatchCandidate[] = []) => {
     setMappingTarget(ch);
+    setDeepSuggestions(suggested);
     const defaultProf =
       ch.epg_profile_id ||
+      suggested[0]?.epg_profile_id ||
       catalog.find((p) => p.channel_count > 0)?.profile_id ||
       catalog[0]?.profile_id ||
       '';
@@ -678,7 +716,8 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
       setChannels((prev) => prev.map((c) => (c.id === mappingTarget.id ? res.channel : c)));
       setSummary(res.summary);
       setMappingTarget(null);
-      notify('success', `Mapped "${res.channel.custom_name || res.channel.name}" → ${profileId}`);
+      setDeepSuggestions([]);
+      notify('success', `Mapped & enabled "${res.channel.custom_name || res.channel.name}" → ${profileId}`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to save mapping');
     }
@@ -1650,19 +1689,26 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                       className={`hover:bg-slate-800/30 ${!ch.enabled || excludedByRule ? 'opacity-55' : ''}`}
                     >
                       <td className="px-4 py-2.5">
-                        <input
-                          type="checkbox"
-                          checked={ch.enabled}
-                          title={
-                            isMapped
-                              ? ch.enabled
-                                ? 'Disable channel'
-                                : 'Enable channel'
-                              : 'Enable & auto-match EPG (or pick EPG manually if no match is found)'
-                          }
-                          onChange={() => handleToggleChannel(ch)}
-                          className="rounded border-slate-600 bg-slate-900 text-sky-500 cursor-pointer"
-                        />
+                        {enablingChannelId === ch.id ? (
+                          <Loader2
+                            className="w-4 h-4 animate-spin text-sky-400"
+                            aria-label="Running deep EPG search…"
+                          />
+                        ) : (
+                          <input
+                            type="checkbox"
+                            checked={ch.enabled}
+                            title={
+                              isMapped
+                                ? ch.enabled
+                                  ? 'Disable channel'
+                                  : 'Enable channel'
+                                : 'Enable & run Deep EPG Search (DirecTV/Gracenote aliases + AI fallback)'
+                            }
+                            onChange={() => handleToggleChannel(ch)}
+                            className="rounded border-slate-600 bg-slate-900 text-sky-500 cursor-pointer"
+                          />
+                        )}
                       </td>
                       <td className="px-3 py-2.5 font-mono text-sky-300 font-semibold">
                         <div>{displayChno}</div>
@@ -2205,10 +2251,53 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                   Choose any EPG profile and click the matching guide channel.
                 </p>
               </div>
-              <button onClick={() => setMappingTarget(null)} className="text-slate-400 hover:text-white cursor-pointer">
+              <button
+                onClick={() => {
+                  setMappingTarget(null);
+                  setDeepSuggestions([]);
+                }}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {deepSuggestions.length > 0 && (
+              <div className="px-4 py-3 border-b border-fuchsia-500/25 bg-fuchsia-950/20 space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-fuchsia-200">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-fuchsia-400" />
+                    Top Deep Search Suggestions (click to map &amp; enable)
+                  </span>
+                  <span className="text-slate-400 font-normal">{deepSuggestions.length} closest</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto">
+                  {deepSuggestions.map((cand) => (
+                    <button
+                      key={`${cand.epg_profile_id}::${cand.epg_channel_id}`}
+                      type="button"
+                      onClick={() => assignEpgChannel(cand.epg_profile_id, cand.epg_channel_id)}
+                      className="text-left rounded-lg border border-fuchsia-500/25 bg-slate-950/80 hover:bg-fuchsia-500/15 hover:border-fuchsia-400/50 px-2.5 py-1.5 transition cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-white truncate">
+                          {cand.channel_number ? `${cand.channel_number} ` : ''}
+                          {cand.display || cand.call_sign}
+                        </span>
+                        <span className="text-[10px] font-mono text-fuchsia-300 shrink-0">
+                          {cand.epg_profile_id}
+                        </span>
+                      </div>
+                      {cand.sample_titles.length > 0 && (
+                        <div className="text-[10px] text-slate-400 truncate mt-0.5">
+                          {cand.sample_titles.slice(0, 2).join(' · ')}
+                        </div>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="p-4 border-b border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <select

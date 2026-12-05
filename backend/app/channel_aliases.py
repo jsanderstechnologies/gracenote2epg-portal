@@ -40,8 +40,8 @@ BRACKET_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Gracenote multi-char callsign suffixes (ordered longest first)
-CALLSIGN_SUFFIX_RE = re.compile(r"(hdp|hde|hdw|hd|dt|ld|cd|lp|ca|tv|sd)$", re.IGNORECASE)
+# Gracenote / DirecTV multi-char callsign suffixes (ordered longest first)
+CALLSIGN_SUFFIX_RE = re.compile(r"(hdp|hde|hdw|ehd|whd|phd|hd|dt|ld|cd|lp|ca|tv|sd)$", re.IGNORECASE)
 
 # Short stems where a trailing single letter ('h', 'e', 'w', 'p') is a Gracenote HD/East/West flag
 SHORT_KNOWN_STEMS: Set[str] = {"fx", "id", "we", "cc", "up", "ci", "e"}
@@ -109,8 +109,8 @@ EMBEDDED_CALLSIGN_RE = re.compile(r"\b([KW][A-Z]{3})(?:-(?:TV|DT|CD|LP|LD|CA))?\
 # covering Gracenote callsigns, common abbreviations, and full IPTV channel names.
 CHANNEL_ALIAS_GROUPS: Dict[str, Tuple[str, ...]] = {
     # --- News & Weather ---
-    "fox_news": ("fnc", "fnch", "fnchd", "foxnews", "foxnewschannel", "foxnewshd"),
-    "fox_business": ("fbn", "fbnh", "fbnhd", "foxbusiness", "foxbusinessnetwork", "foxbiz"),
+    "fox_news": ("fnc", "fnch", "fnchd", "foxnc", "foxnchd", "foxnews", "foxnewschannel", "foxnewshd"),
+    "fox_business": ("fbn", "fbnh", "fbnhd", "foxbiz", "foxbusiness", "foxbusinessnetwork"),
     "fox_weather": ("foxwx", "foxweather", "foxweatherhd"),
     "cnn": ("cnn", "cnnh", "cnnhd", "cablenewsnetwork"),
     "cnn_intl": ("cnni", "cnnih", "cnnihd", "cnninternational", "cnnintl"),
@@ -118,15 +118,15 @@ CHANNEL_ALIAS_GROUPS: Dict[str, Tuple[str, ...]] = {
     "msnbc": ("msnbc", "msnbch", "msnbchd"),
     "cnbc": ("cnbc", "cnbch", "cnbchd"),
     "cnbc_world": ("cnbcw", "cnbcworld"),
-    "newsmax": ("newsmax", "nmax", "nmaxhd", "newsmaxtv", "newsmaxhd"),
-    "newsnation": ("newsnation", "newstn", "newstnhd", "wgna", "wgnamerica", "wgnahd"),
+    "newsmax": ("newsmax", "newsmx", "nmax", "nmaxhd", "newsmaxtv", "newsmaxhd"),
+    "newsnation": ("newsnation", "newstn", "newstnhd", "nwsntn", "nwsntnhd", "wgna", "wgnamerica", "wgnahd"),
     "oann": ("oan", "oann", "oanhd", "oneamericanews", "oneamericanewsnetwork"),
     "cspan": ("cspan", "cspan1", "cspanhd"),
     "cspan2": ("cspan2", "cspan2hd"),
     "cspan3": ("cspan3", "cspan3hd"),
-    "weather_channel": ("twc", "twch", "twchd", "weatherchannel", "theweatherchannel"),
+    "weather_channel": ("twc", "twch", "twchd", "weath", "weathhd", "weatherchannel", "theweatherchannel"),
     "accuweather": ("accuw", "accuweath", "accuweather", "accuwx"),
-    "bloomberg": ("bloom", "bloomh", "bloomhd", "bloomberg", "bloombergtv", "bloombergtelevision"),
+    "bloomberg": ("bloom", "bloomh", "bloomhd", "blmbg", "blmbghd", "bloomberg", "bloombergtv", "bloombergtelevision"),
     "bbc_news": ("bbcwn", "bbcworld", "bbcworldnews", "bbcnews", "bbcnewshd"),
     "bbc_america": ("bbca", "bbcah", "bbcahd", "bbcamerica", "bbcamericahd"),
     "cbs_news": ("cbsn", "cbsnews", "cbsnews247"),
@@ -144,12 +144,12 @@ CHANNEL_ALIAS_GROUPS: Dict[str, Tuple[str, ...]] = {
     "animal_planet": ("apl", "aplh", "aplhd", "animalplanet", "animalplanethd"),
     "science": ("sci", "scih", "scihd", "science", "sciencechannel"),
     "tlc": ("tlc", "tlch", "tlchd", "thelearningchannel"),
-    "travel": ("trav", "travh", "travhd", "travel", "travelchannel"),
+    "travel": ("trav", "travh", "travhd", "trvl", "trvlhd", "travel", "travelchannel"),
     "hgtv": ("hgtv", "hgtvh", "hgtvhd", "homeandgarden", "homegarden"),
     "food_network": ("food", "foodh", "foodhd", "foodnetwork"),
     "cooking": ("cook", "cookh", "cookhd", "cooking", "cookingchannel"),
     "magnolia": ("magn", "magnh", "magnhd", "magnolia", "magnolianetwork", "diy", "diyhd", "diynetwork"),
-    "motortrend": ("mtrtrd", "mtrend", "mtrhd", "motortrend", "velocity", "velhd"),
+    "motortrend": ("mtrtrd", "mtrend", "mtrhd", "motortrend", "velocity", "vel", "velhd"),
     "destination_america": ("dam", "damh", "damhd", "dest", "destinationamerica"),
     "ahc": ("ahc", "ahch", "ahchd", "americanheroes", "americanheroeschannel"),
     "own": ("own", "ownh", "ownhd", "oprahwinfrey", "oprahwinfreynetwork"),
@@ -198,14 +198,14 @@ CHANNEL_ALIAS_GROUPS: Dict[str, Tuple[str, ...]] = {
     "sundance": ("sund", "sundh", "sundhd", "sundance", "sundancetv"),
     "tcm": ("tcm", "tcmh", "tcmhd", "turnerclassicmovies", "turnerclassic"),
     "hallmark": ("hall", "hallh", "hallhd", "hallmark", "hallmarkchannel"),
-    "hallmark_mystery": ("hmm", "hmmh", "hmmhd", "hallmarkmystery", "hallmarkmoviesandmysteries", "hallmarkmoviesmysteries"),
-    "hallmark_family": ("hfam", "hdrama", "hallmarkfamily", "hallmarkdrama"),
-    "gaf": ("gaf", "gac", "gachd", "gafam", "gafhd", "greatamericanfamily"),
-    "uptv": ("up", "uptv", "uptvhd"),
+    "hallmark_mystery": ("hmm", "hmmh", "hmmhd", "hallmm", "hallmmhd", "hallmarkmystery", "hallmarkmoviesandmysteries", "hallmarkmoviesmysteries"),
+    "hallmark_family": ("hfam", "hfamhd", "hdrama", "halldr", "hallmarkfamily", "hallmarkdrama"),
+    "gaf": ("gaf", "gac", "gachd", "gacfm", "gafam", "gafhd", "greatamericanfamily"),
+    "uptv": ("up", "uphd", "uptv", "uptvhd"),
     "insp": ("insp", "insph", "insphd", "inspiration"),
     "gsn": ("gsn", "gsnh", "gsnhd", "gameshownetwork"),
     "reelz": ("reelz", "reelzhd", "reelzchannel"),
-    "ovation": ("ovatn", "ovation", "ovationhd"),
+    "ovation": ("ovatn", "ovatnhd", "ovtn", "ovation", "ovationhd"),
     "axs_tv": ("axs", "axstv", "axstvhd"),
     "rfd_tv": ("rfd", "rfdtv", "rfdtvhd"),
     "freeform": ("free", "freeh", "freehd", "fform", "freeform", "abcfamily"),
@@ -254,19 +254,28 @@ CHANNEL_ALIAS_GROUPS: Dict[str, Tuple[str, ...]] = {
     "nhl_network": ("nhl", "nhln", "nhlnhd", "nhlhd", "nhlnet", "nhlnetwork"),
     "golf_channel": ("golf", "golfh", "golfhd", "golfchannel"),
     "tennis_channel": ("tenn", "tennh", "tennhd", "tennis", "tennischannel"),
-    "outdoor_channel": ("outd", "outdhd", "outdoor", "outdoorchannel"),
+    "outdoor_channel": ("outd", "outdhd", "outdr", "outdoor", "outdoorchannel"),
     "sportsman_channel": ("sprtmn", "sportsman", "sportsmanchannel"),
     "pursuit_channel": ("prst", "pursuit", "pursuitchannel"),
     "mavtv": ("mavtv", "mavtvhd", "mav"),
+    "fanduel_tv": ("fdtv", "fdtvhd", "fandueltv", "tvg", "tvghd"),
+    "willow": ("wilw", "willow", "willowhd", "willowcricket"),
+    "altitude": ("alt", "althd", "altitudesports"),
+    "root_sports": ("root", "rootnw", "roothd", "rootsports"),
+    "monumental": ("mnmt", "mnmthd", "monumentalsports"),
+    "space_city": ("schn", "schnn", "spacecityhomenetwork", "spacecitysports"),
+    "chsn": ("chsn", "chsnhd", "chicagosportsnetwork"),
     "bein_sports": ("bein", "beinhd", "beinsports"),
     "tudn": ("tudn", "tudnhd"),
     "yes_network": ("yes", "yeshd", "yesnetwork"),
     "nesn": ("nesn", "nesnhd"),
     "sny": ("sny", "snyhd"),
     "msg": ("msg", "msghd"),
+    "msgsn": ("msgsn", "msgsnhd", "msgplus"),
     "masn": ("masn", "masnhd"),
-    "marquee": ("marq", "marquee", "marqueesports", "marqueesportsnetwork"),
-    "snla": ("snla", "spectrumsportsnetla"),
+    "masn2": ("masn2", "masn2hd"),
+    "marquee": ("marq", "marqhd", "marquee", "marqueesports", "marqueesportsnetwork"),
+    "snla": ("snla", "snlahd", "spectrumsportsnetla"),
     "tsn1": ("tsn1", "tsn1hd"),
     "tsn2": ("tsn2", "tsn2hd"),
     "tsn3": ("tsn3", "tsn3hd"),
@@ -289,32 +298,33 @@ CHANNEL_ALIAS_GROUPS: Dict[str, Tuple[str, ...]] = {
     "thrillermax": ("tmax", "tmaxhd", "thrillermax"),
     "moviemax": ("mvmax", "moviemax"),
     "5starmax": ("5max", "5starmax", "fivestarmax"),
-    "showtime": ("sho", "shoh", "shohd", "show", "showhd", "showtime", "shoe", "showw", "pwithsho", "paramountwithshowtime"),
+    "showtime": ("sho", "shoh", "shohd", "show", "showhd", "showtime", "shoe", "showw", "pwithsho", "paramountwithshowtime", "paramountpluswithshowtime"),
     "showtime2": ("sho2", "sho2hd", "show2", "showtime2", "showtimetwo"),
-    "showtime_showcase": ("shoc", "shochd", "shoshowcase", "showtimeshowcase"),
-    "showtime_extreme": ("shox", "shoxhd", "shoextreme", "showtimeextreme"),
-    "showtime_next": ("shon", "shonext", "showtimenext"),
+    "showtime_showcase": ("shoc", "shochd", "shoshow", "shoshowcase", "showtimeshowcase"),
+    "showtime_extreme": ("shox", "shoxhd", "shoext", "shoextreme", "showtimeextreme"),
+    "showtime_next": ("shon", "shonhd", "shonext", "showtimenext"),
     "showtime_women": ("showmn", "showomen", "showtimewomen"),
-    "showtime_xbet": ("shoxbet", "showtimexbet"),
+    "showtime_xbet": ("shoxbet", "shobet", "showtimexbet"),
     "tmc": ("tmc", "tmch", "tmchd", "themoviechannel"),
     "tmc_xtra": ("tmcx", "tmcxhd", "tmcxtra", "themoviechannelxtra"),
     "flix": ("flix", "flixhd"),
     "starz": ("strz", "strzh", "strzhd", "starz", "starzhd", "strze", "strzw"),
-    "starz_edge": ("stze", "strzedg", "starzedge"),
-    "starz_cinema": ("stzcin", "strzcin", "starzcinema"),
-    "starz_comedy": ("stzcom", "strzcom", "starzcomedy"),
+    "starz_edge": ("stze", "stzehd", "strzed", "strzedg", "starzedge"),
+    "starz_cinema": ("stzcin", "strzci", "strzcin", "starzcinema"),
+    "starz_comedy": ("stzcom", "strzco", "strzcom", "starzcomedy"),
     "starz_inblack": ("stzib", "strzib", "starzinblack"),
     "starz_kids": ("stzkf", "strzkf", "starzkids", "starzkidsfamily"),
-    "starz_encore": ("encr", "encrh", "encrhd", "encore", "starzencore"),
-    "starz_encore_action": ("encra", "encoreaction", "starzencoreaction"),
-    "starz_encore_classic": ("encrc", "encoreclassic", "starzencoreclassic"),
-    "starz_encore_westerns": ("encrw", "encorewesterns", "starzencorewesterns"),
-    "starz_encore_black": ("encrb", "encoreblack", "starzencoreblack"),
-    "starz_encore_suspense": ("encrs", "encoresuspense", "starzencoresuspense"),
+    "starz_encore": ("encr", "encrh", "encrhd", "stzenc", "encore", "starzencore"),
+    "starz_encore_action": ("encra", "stzena", "encoreaction", "starzencoreaction"),
+    "starz_encore_classic": ("encrc", "stzencl", "encoreclassic", "starzencoreclassic"),
+    "starz_encore_westerns": ("encrw", "stzencw", "encorewesterns", "starzencorewesterns"),
+    "starz_encore_black": ("encrb", "stzenb", "encoreblack", "starzencoreblack"),
+    "starz_encore_suspense": ("encrs", "stzens", "encoresuspense", "starzencoresuspense"),
+    "starz_encore_family": ("encrf", "stzenf", "encorefamily", "starzencorefamily"),
     "mgm_plus": ("mgmp", "mgmphd", "mgmplus", "epix", "epixh", "epixhd"),
-    "mgm_plus_hits": ("mgmhits", "mgmplushits", "epix2", "epixhits"),
+    "mgm_plus_hits": ("mgmhits", "mgmplushits", "epix2", "epixhit", "epixhits"),
     "mgm_plus_marquee": ("mgmmarq", "mgmplusmarquee", "epixmarquee"),
-    "mgm_plus_drivein": ("mgmdrv", "mgmplusdrivein", "epixdrivein"),
+    "mgm_plus_drivein": ("mgmdrv", "mgmplusdrivein", "epixdrv", "epixdrivein"),
 
     # --- OTA Diginets & Spanish & Religious ---
     "metv": ("metv", "metvhd"),
@@ -510,6 +520,17 @@ def is_epg_hd_feed(meta: Dict[str, Any]) -> bool:
     joined = " ".join([cs, *(meta.get("display_names") or [])])
     if re.search(r"\b(hd|fhd|uhd|4k|hdtv)\b", joined, re.IGNORECASE):
         return True
-    if len(cs) >= 4 and cs.endswith(("HD", "HDP", "HDE", "HDW", "DT", "H")):
+    if len(cs) >= 4 and cs.endswith(("HD", "HDP", "HDE", "HDW", "EHD", "WHD", "PHD", "DT", "H")):
         return True
     return False
+
+
+def extract_acronym(text: str) -> str:
+    """Build acronym from multi-word channel name (e.g. 'Turner Classic Movies' -> 'tcm', 'Fox Sports 1' -> 'fs1')."""
+    cleaned = clean_channel_name(text)
+    words = [w for w in re.findall(r"[a-z0-9]+", cleaned.lower()) if w not in ("the", "of", "and", "in", "on", "us", "usa", "hd", "fhd", "uhd", "4k", "sd", "live")]
+    if len(words) < 2 or len(words) > 6:
+        return ""
+    parts = [w if w.isdigit() else w[0] for w in words]
+    acr = "".join(parts)
+    return acr if len(acr) >= 2 else ""

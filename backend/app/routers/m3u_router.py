@@ -20,6 +20,7 @@ from ..ai_match_service import (
     AiMatchError,
     ai_match_m3u_channels,
     apply_ai_matches,
+    deep_match_single_channel,
     list_available_ai_models,
     test_ai_connection,
 )
@@ -423,26 +424,58 @@ def update_channel(channel_id: int, payload: M3uChannelUpdateRequest):
         if not db.get_profile(pid):
             raise HTTPException(status_code=400, detail=f"EPG profile '{pid}' not found")
     auto_matched = False
-    # When enabling an unmapped channel, try automatic EPG matching first;
+    # When enabling an unmapped channel via PUT, run local deep search (Stages 1+2) first;
     # only enable if an EPG channel is found (or explicitly supplied).
     if updates.get("enabled") is True:
         eff_pid = updates["epg_profile_id"] if "epg_profile_id" in updates else existing.get("epg_profile_id")
         eff_ecid = updates["epg_channel_id"] if "epg_channel_id" in updates else existing.get("epg_channel_id")
         if not ((eff_pid or "").strip() and (eff_ecid or "").strip()):
-            matched_epg = auto_match_single_channel(channel_id)
-            if matched_epg:
-                updates["epg_profile_id"] = matched_epg[0]
-                updates["epg_channel_id"] = matched_epg[1]
-                auto_matched = True
-            else:
+            deep_applied = deep_match_single_channel(
+                channel_id, use_ai=False, apply_and_enable=True
+            )
+            if not deep_applied["matched"]:
                 raise HTTPException(
                     status_code=400,
                     detail="No automatic EPG match found. Assign an EPG channel to enable this channel.",
                 )
+            other_updates = {k: v for k, v in updates.items() if k != "enabled"}
+            ch_out = db.update_m3u_channel(channel_id, other_updates) if other_updates else deep_applied["channel"]
+            return {
+                "channel": ch_out,
+                "auto_matched": True,
+                "match_method": deep_applied["match_method"],
+                "match_reason": deep_applied["match_reason"],
+                "summary": get_combined_summary(),
+            }
     updated = db.update_m3u_channel(channel_id, updates)
     if not updated:
         raise HTTPException(status_code=404, detail=f"Channel {channel_id} not found")
     return {"channel": updated, "auto_matched": auto_matched, "summary": get_combined_summary()}
+
+
+class DeepMatchChannelRequest(BaseModel):
+    profile_ids: Optional[List[str]] = None
+    use_ai: bool = True
+    apply_and_enable: bool = True
+
+
+@api_router.post("/channels/{channel_id}/deep-match")
+async def deep_match_channel(
+    channel_id: int,
+    payload: Optional[DeepMatchChannelRequest] = None,
+):
+    req = payload or DeepMatchChannelRequest()
+    try:
+        res = await run_in_threadpool(
+            deep_match_single_channel,
+            channel_id,
+            req.profile_ids,
+            req.use_ai,
+            req.apply_and_enable,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {**res, "summary": get_combined_summary()}
 
 
 @api_router.post("/channels/{channel_id}/test-stream")

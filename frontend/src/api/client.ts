@@ -8,6 +8,7 @@ import type {
   BackupRestoreResponse,
   CacheOverview,
   ChannelStreamProbeResult,
+  DeepMatchChannelResponse,
   EpgCatalogProfile,
   EpgChannel,
   EpgProgramme,
@@ -442,6 +443,14 @@ export const api = {
   testChannelStream: (channelId: number) =>
     request<ChannelStreamProbeResult>(`/api/m3u/channels/${channelId}/test-stream`, {
       method: 'POST',
+    }),
+  deepMatchM3uChannel: (
+    channelId: number,
+    payload: { profile_ids?: string[]; use_ai?: boolean; apply_and_enable?: boolean } = {}
+  ) =>
+    request<DeepMatchChannelResponse>(`/api/m3u/channels/${channelId}/deep-match`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   bulkUpdateM3uChannels: (payload: {
     channel_ids: number[];

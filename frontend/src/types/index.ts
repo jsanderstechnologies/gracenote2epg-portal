@@ -403,6 +403,32 @@ export interface AiMatchRunResponse {
   summary: M3uCombinedSummary;
 }
 
+export interface DeepMatchCandidate {
+  epg_profile_id: string;
+  epg_channel_id: string;
+  channel_number: string;
+  call_sign: string;
+  display: string;
+  label: string;
+  affiliate: string;
+  sample_titles: string[];
+  score: number;
+}
+
+export interface DeepMatchChannelResponse {
+  matched: boolean;
+  match_method: 'exact_alias' | 'deep_local' | 'ai' | 'none' | string;
+  match_confidence: number;
+  match_reason: string;
+  ai_provider: string;
+  ai_model: string;
+  ai_attempted: boolean;
+  ai_error: string;
+  channel: M3uChannel;
+  candidates: DeepMatchCandidate[];
+  summary: M3uCombinedSummary;
+}
+
 export interface ChannelStreamProbeResult {
   ok: boolean;
   is_stalker: boolean;
