@@ -339,6 +339,10 @@ def _call_llm_json(
             raise AiMatchError(
                 "xAI Grok API key is not configured. Add your API key in AI Matching Settings (or set XAI_API_KEY)."
             )
+        if api_key.startswith("AIza"):
+            raise AiMatchError(
+                "The saved key starts with 'AIza' (Google Gemini), not 'xai-' (xAI Grok). Paste your xAI API key from console.x.ai in AI Settings."
+            )
         endpoint = "https://api.x.ai/v1/chat/completions"
         model = model or "grok-3-mini"
     elif provider == "openai":
@@ -410,18 +414,30 @@ def _call_llm_json(
     return _extract_json_object(text)
 
 
+def _merge_override_config(cfg: Dict[str, Any], override_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not override_config:
+        return cfg
+    merged = dict(cfg)
+    for k in ("provider", "base_url", "model"):
+        if override_config.get(k) is not None:
+            merged[k] = str(override_config[k]).strip()
+    prov = (merged.get("provider") or "gemini").strip().lower()
+    if prov == "xai":
+        prov = "grok"
+    merged["provider"] = prov
+    if override_config.get("api_key"):
+        merged["api_key"] = str(override_config["api_key"]).strip()
+    else:
+        # Always pull the saved key belonging specifically to `prov` (never leak another provider's key!)
+        per_keys = cfg.get("provider_api_keys") or {}
+        merged["api_key"] = str(per_keys.get(prov) or "")
+    return merged
+
+
 def test_ai_connection(override_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Verify configured AI provider credentials & model reachability."""
     db = get_db()
-    cfg = db.get_ai_match_config(include_secret=True)
-    if override_config:
-        merged = dict(cfg)
-        for k in ("provider", "base_url", "model"):
-            if override_config.get(k) is not None:
-                merged[k] = str(override_config[k]).strip()
-        if override_config.get("api_key"):
-            merged["api_key"] = str(override_config["api_key"]).strip()
-        cfg = merged
+    cfg = _merge_override_config(db.get_ai_match_config(include_secret=True), override_config)
 
     result = _call_llm_json(
         cfg,
@@ -438,17 +454,9 @@ def test_ai_connection(override_config: Optional[Dict[str, Any]] = None) -> Dict
 
 
 def list_available_ai_models(override_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Query the configured Gemini, OpenAI, or Ollama/OpenAI-compatible endpoint for available chat models."""
+    """Query the configured Gemini, xAI Grok, OpenAI, or Ollama/OpenAI-compatible endpoint for available chat models."""
     db = get_db()
-    cfg = db.get_ai_match_config(include_secret=True)
-    if override_config:
-        merged = dict(cfg)
-        for k in ("provider", "base_url", "model"):
-            if override_config.get(k) is not None:
-                merged[k] = str(override_config[k]).strip()
-        if override_config.get("api_key"):
-            merged["api_key"] = str(override_config["api_key"]).strip()
-        cfg = merged
+    cfg = _merge_override_config(db.get_ai_match_config(include_secret=True), override_config)
 
     provider = cfg.get("provider", "gemini")
     api_key = (cfg.get("api_key") or "").strip()
@@ -491,6 +499,10 @@ def list_available_ai_models(override_config: Optional[Dict[str, Any]] = None) -
     if provider == "grok":
         if not api_key:
             raise AiMatchError("Enter your xAI Grok API key first to load available models.")
+        if api_key.startswith("AIza"):
+            raise AiMatchError(
+                "The saved key starts with 'AIza' (Google Gemini), not 'xai-' (xAI Grok). Paste your xAI API key from console.x.ai."
+            )
         resp = requests.get(
             "https://api.x.ai/v1/models",
             headers={"Authorization": f"Bearer {api_key}"},

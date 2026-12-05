@@ -365,6 +365,8 @@ export interface AiMatchConfig {
   batch_size: number;
   has_api_key: boolean;
   api_key_preview: string;
+  provider_key_previews?: Record<string, string>;
+  provider_models?: Record<string, string>;
 }
 
 export interface AiMatchSuggestion {

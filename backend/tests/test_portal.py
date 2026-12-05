@@ -2121,7 +2121,22 @@ http://iptv.local/sd_abc.ts
     assert add.status_code == 201
     ch = client.get("/api/m3u/channels?source_id=grok-src").json()["channels"][0]
 
-    # Save xAI Grok config
+    # Save a Gemini key first, then switch to Grok without an API key -> MUST NOT inherit Gemini's key!
+    g_saved = client.put(
+        "/api/m3u/ai-config",
+        json={"provider": "gemini", "api_key": "AIzaGeminiOnlyKey1111", "model": "gemini-3.5-flash-lite"},
+    )
+    assert g_saved.status_code == 200
+    assert g_saved.json()["api_key_preview"] == "AIza…1111"
+
+    grok_empty = client.put("/api/m3u/ai-config", json={"provider": "grok"})
+    assert grok_empty.status_code == 200
+    assert grok_empty.json()["provider"] == "grok"
+    assert grok_empty.json()["has_api_key"] is False
+    assert grok_empty.json()["provider_key_previews"]["gemini"] == "AIza…1111"
+    assert grok_empty.json()["provider_key_previews"]["grok"] == ""
+
+    # Save xAI Grok config -> preserves Gemini key separately
     saved = client.put(
         "/api/m3u/ai-config",
         json={"provider": "grok", "api_key": "xai-SecretGrokKey9988", "model": "grok-3-mini"},
@@ -2131,6 +2146,7 @@ http://iptv.local/sd_abc.ts
     assert saved.json()["model"] == "grok-3-mini"
     assert saved.json()["has_api_key"] is True
     assert saved.json()["api_key_preview"] == "xai-…9988"
+    assert saved.json()["provider_key_previews"]["gemini"] == "AIza…1111"
 
     class FakeResp:
         def __init__(self, status_code: int, payload: dict):

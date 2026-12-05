@@ -1083,40 +1083,39 @@ class Database:
         env_provider = os.environ.get("AI_PROVIDER", "").strip().lower()
         if env_provider == "xai":
             env_provider = "grok"
-        env_gemini = os.environ.get("GEMINI_API_KEY", "").strip()
-        env_grok = os.environ.get("XAI_API_KEY", "").strip()
-        env_openai = os.environ.get("OPENAI_API_KEY", "").strip()
+        env_keys = {
+            "gemini": os.environ.get("GEMINI_API_KEY", "").strip(),
+            "grok": os.environ.get("XAI_API_KEY", "").strip(),
+            "openai": os.environ.get("OPENAI_API_KEY", "").strip(),
+            "openai_compatible": "",
+        }
         env_base_url = os.environ.get("AI_BASE_URL", "").strip()
         env_model = os.environ.get("AI_MODEL", "").strip()
 
         valid_providers = ("gemini", "grok", "openai", "openai_compatible")
         if env_provider in valid_providers:
             default_provider = env_provider
-        elif env_grok and not env_gemini and not env_openai:
+        elif env_keys["grok"] and not env_keys["gemini"] and not env_keys["openai"]:
             default_provider = "grok"
-        elif env_openai and not env_gemini:
+        elif env_keys["openai"] and not env_keys["gemini"]:
             default_provider = "openai"
         else:
             default_provider = "gemini"
 
-        default_key = (
-            env_gemini
-            if default_provider == "gemini"
-            else (env_grok if default_provider == "grok" else env_openai)
-        )
         default_models = {
             "gemini": "gemini-3.5-flash-lite",
             "grok": "grok-3-mini",
             "openai": "gpt-4o-mini",
             "openai_compatible": "llama3.2",
         }
-        default_model = env_model or default_models[default_provider]
+        provider_api_keys: Dict[str, str] = dict(env_keys)
+        provider_models: Dict[str, str] = dict(default_models)
+        if env_model:
+            provider_models[default_provider] = env_model
 
         cfg: Dict[str, Any] = {
             "provider": default_provider,
-            "api_key": default_key,
             "base_url": env_base_url,
-            "model": default_model,
             "min_confidence": 0.75,
             "batch_size": 20,
         }
@@ -1130,9 +1129,28 @@ class Database:
                     if prov not in valid_providers:
                         prov = "gemini"
                     cfg["provider"] = prov
-                    cfg["api_key"] = str(data.get("api_key") or "")
                     cfg["base_url"] = str(data.get("base_url") or "").strip()
-                    cfg["model"] = str(data.get("model") or default_models[prov]).strip() or default_models[prov]
+
+                    # Load per-provider keys (and migrate legacy single `api_key` safely to its own provider)
+                    saved_keys = data.get("provider_api_keys")
+                    if isinstance(saved_keys, dict):
+                        for p in valid_providers:
+                            if p in saved_keys:
+                                provider_api_keys[p] = str(saved_keys.get(p) or "").strip()
+                    elif "api_key" in data:
+                        # Legacy single-key format belongs ONLY to the saved provider
+                        legacy_key = str(data.get("api_key") or "").strip()
+                        provider_api_keys[prov] = legacy_key
+
+                    saved_models = data.get("provider_models")
+                    if isinstance(saved_models, dict):
+                        for p in valid_providers:
+                            val = str(saved_models.get(p) or "").strip()
+                            if val:
+                                provider_models[p] = val
+                    if data.get("model"):
+                        provider_models[prov] = str(data.get("model") or "").strip() or default_models[prov]
+
                     try:
                         mc = float(data.get("min_confidence", 0.75))
                         cfg["min_confidence"] = max(0.5, min(0.99, round(mc, 2)))
@@ -1146,24 +1164,29 @@ class Database:
             except json.JSONDecodeError:
                 pass
 
-        key_val = cfg["api_key"]
-        preview = ""
-        if len(key_val) >= 8:
-            preview = f"{key_val[:4]}…{key_val[-4:]}"
-        elif key_val:
-            preview = "••••"
+        def _mask(k: str) -> str:
+            if len(k) >= 8:
+                return f"{k[:4]}…{k[-4:]}"
+            return "••••" if k else ""
 
-        out = {
-            "provider": cfg["provider"],
+        active_prov = cfg["provider"]
+        key_val = provider_api_keys.get(active_prov, "")
+        active_model = provider_models.get(active_prov) or default_models[active_prov]
+
+        out: Dict[str, Any] = {
+            "provider": active_prov,
             "base_url": cfg["base_url"],
-            "model": cfg["model"],
+            "model": active_model,
             "min_confidence": cfg["min_confidence"],
             "batch_size": cfg["batch_size"],
             "has_api_key": bool(key_val),
-            "api_key_preview": preview,
+            "api_key_preview": _mask(key_val),
+            "provider_key_previews": {p: _mask(provider_api_keys.get(p, "")) for p in valid_providers},
+            "provider_models": {p: provider_models.get(p) or default_models[p] for p in valid_providers},
         }
         if include_secret:
             out["api_key"] = key_val
+            out["provider_api_keys"] = dict(provider_api_keys)
         return out
 
     def save_ai_match_config(self, updates: Dict[str, Any]) -> Dict[str, Any]:
@@ -1184,17 +1207,25 @@ class Database:
             "openai": "gpt-4o-mini",
             "openai_compatible": "llama3.2",
         }
-        default_model = default_models[prov]
-        model = str(updates.get("model", cur["model"]) or "").strip() or default_model
+        provider_models = dict(cur.get("provider_models") or default_models)
+        provider_api_keys = dict(cur.get("provider_api_keys") or {})
+
+        # If provider changed and caller didn't pass an explicit model, use that provider's saved/default model
+        incoming_model = str(updates.get("model") or "").strip() if "model" in updates else ""
+        if incoming_model:
+            model = incoming_model
+        else:
+            model = provider_models.get(prov) or default_models[prov]
         if prov == "gemini" and model.startswith("models/"):
             model = model[len("models/") :]
+        provider_models[prov] = model
 
+        # Update ONLY the selected provider's API key (never copy another provider's key!)
         if updates.get("clear_api_key"):
-            api_key = ""
+            provider_api_keys[prov] = ""
         elif updates.get("api_key") is not None and str(updates.get("api_key")).strip() != "":
-            api_key = str(updates["api_key"]).strip()
-        else:
-            api_key = cur["api_key"]
+            provider_api_keys[prov] = str(updates["api_key"]).strip()
+        api_key = provider_api_keys.get(prov, "")
 
         try:
             mc = float(updates.get("min_confidence", cur["min_confidence"]))
@@ -1211,6 +1242,8 @@ class Database:
         stored = {
             "provider": prov,
             "api_key": api_key,
+            "provider_api_keys": provider_api_keys,
+            "provider_models": provider_models,
             "base_url": base_url,
             "model": model,
             "min_confidence": mc,

@@ -126,15 +126,18 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
       });
   }, []);
 
+  const activeSavedPreview =
+    config?.provider_key_previews?.[provider] ??
+    (config?.provider === provider ? config.api_key_preview : '') ??
+    '';
+  const activeHasSavedKey = Boolean(activeSavedPreview);
+
   const handleProviderChange = (nextProv: AiMatchConfig['provider']) => {
     setProvider(nextProv);
     setAvailableModels([]);
-    if (
-      !model ||
-      Object.values(DEFAULT_MODELS).includes(model)
-    ) {
-      setModel(DEFAULT_MODELS[nextProv]);
-    }
+    setApiKey('');
+    const savedModelForProv = config?.provider_models?.[nextProv];
+    setModel(savedModelForProv || DEFAULT_MODELS[nextProv]);
   };
 
   const handleLoadModels = async () => {
@@ -438,8 +441,8 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
                   placeholder={
-                    config?.has_api_key
-                      ? `Saved (${config.api_key_preview}) — enter to replace`
+                    activeHasSavedKey
+                      ? `Saved (${activeSavedPreview}) — enter to replace`
                       : provider === 'gemini'
                       ? 'AIza...'
                       : provider === 'grok'
@@ -450,13 +453,13 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
                   }
                   className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-white focus:border-fuchsia-500 focus:outline-none"
                 />
-                {config?.has_api_key && (
+                {activeHasSavedKey && (
                   <button
                     type="button"
                     onClick={() => handleSaveSettings(true)}
                     disabled={savingCfg}
                     className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-rose-950 text-[11px] text-slate-300 hover:text-rose-300 cursor-pointer shrink-0"
-                    title="Clear saved API key"
+                    title={`Clear saved ${provider} API key`}
                   >
                     Clear
                   </button>
