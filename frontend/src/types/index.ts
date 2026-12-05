@@ -358,7 +358,7 @@ export interface M3uOutputConfig {
 }
 
 export interface AiMatchConfig {
-  provider: 'gemini' | 'openai' | 'openai_compatible';
+  provider: 'gemini' | 'grok' | 'openai' | 'openai_compatible';
   base_url: string;
   model: string;
   min_confidence: number;

@@ -478,7 +478,7 @@ export const api = {
   getEpgCatalog: () => request<{ profiles: EpgCatalogProfile[] }>('/api/m3u/epg-catalog'),
   getAiMatchConfig: () => request<AiMatchConfig>('/api/m3u/ai-config'),
   saveAiMatchConfig: (payload: {
-    provider: 'gemini' | 'openai' | 'openai_compatible';
+    provider: AiMatchConfig['provider'];
     api_key?: string;
     clear_api_key?: boolean;
     base_url?: string;
@@ -491,7 +491,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listAiModels: (payload?: {
-    provider: 'gemini' | 'openai' | 'openai_compatible';
+    provider: AiMatchConfig['provider'];
     api_key?: string;
     base_url?: string;
   }) =>
@@ -500,7 +500,7 @@ export const api = {
       { method: 'POST', body: JSON.stringify(payload || {}) }
     ),
   testAiMatchConfig: (payload?: {
-    provider: 'gemini' | 'openai' | 'openai_compatible';
+    provider: AiMatchConfig['provider'];
     api_key?: string;
     base_url?: string;
     model?: string;

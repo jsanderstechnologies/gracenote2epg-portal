@@ -39,6 +39,7 @@ interface AiMatchPanelProps {
 
 const DEFAULT_MODELS: Record<AiMatchConfig['provider'], string> = {
   gemini: 'gemini-3.5-flash-lite',
+  grok: 'grok-3-mini',
   openai: 'gpt-4o-mini',
   openai_compatible: 'llama3.2',
 };
@@ -336,7 +337,7 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
             )}
           </h3>
           <p className="text-xs text-slate-400 mt-0.5">
-            Uses AI (Gemini, OpenAI, or local Ollama) to match tricky channel names, local city affiliates, and aliases that rule-based matching missed.
+            Uses AI (Gemini, xAI Grok, OpenAI, or local Ollama) to match tricky channel names, local city affiliates, and aliases that rule-based matching missed.
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -367,6 +368,7 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
                 className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white focus:border-fuchsia-500 focus:outline-none"
               >
                 <option value="gemini">Google Gemini (Free tier available)</option>
+                <option value="grok">xAI Grok (api.x.ai)</option>
                 <option value="openai">OpenAI</option>
                 <option value="openai_compatible">Local Ollama / OpenAI-Compatible</option>
               </select>
@@ -440,6 +442,8 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
                       ? `Saved (${config.api_key_preview}) — enter to replace`
                       : provider === 'gemini'
                       ? 'AIza...'
+                      : provider === 'grok'
+                      ? 'xai-...'
                       : provider === 'openai'
                       ? 'sk-...'
                       : 'Optional'
@@ -507,6 +511,8 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
             <p className="text-[11px] text-slate-500">
               {provider === 'gemini'
                 ? 'Get a free API key at aistudio.google.com, or set GEMINI_API_KEY env var.'
+                : provider === 'grok'
+                ? 'Uses xAI Grok API (api.x.ai/v1) or XAI_API_KEY env var. Click "Load Available Models" to pick a model.'
                 : provider === 'openai'
                 ? 'Uses OpenAI Chat Completions API (or OPENAI_API_KEY env var).'
                 : 'Works with local Ollama (http://<lan-ip>:11434/v1), LM Studio, or OpenRouter.'}

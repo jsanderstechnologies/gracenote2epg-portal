@@ -2082,6 +2082,110 @@ http://iptv.local/mystery.ts
     assert chs3[kgtv["id"]]["enabled"] is True
 
 
+def test_ai_grok_provider_models_test_and_matching(client, monkeypatch):
+    """Verify xAI Grok provider config, live /v1/models discovery, connectivity test, and EPG matching."""
+    profile_paths("default")["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+    m3u = """#EXTM3U
+#EXTINF:-1 group-title="Locals",San Diego ABC 10 Feed
+http://iptv.local/sd_abc.ts
+"""
+    add = client.post(
+        "/api/m3u/sources/paste",
+        json={"id": "grok-src", "name": "Grok Src", "content": m3u, "auto_match": False},
+    )
+    assert add.status_code == 201
+    ch = client.get("/api/m3u/channels?source_id=grok-src").json()["channels"][0]
+
+    # Save xAI Grok config
+    saved = client.put(
+        "/api/m3u/ai-config",
+        json={"provider": "grok", "api_key": "xai-SecretGrokKey9988", "model": "grok-3-mini"},
+    )
+    assert saved.status_code == 200
+    assert saved.json()["provider"] == "grok"
+    assert saved.json()["model"] == "grok-3-mini"
+    assert saved.json()["has_api_key"] is True
+    assert saved.json()["api_key_preview"] == "xai-…9988"
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self.text = json.dumps(payload)
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        assert url == "https://api.x.ai/v1/models"
+        assert (headers or {}).get("Authorization") == "Bearer xai-SecretGrokKey9988"
+        return FakeResp(
+            200,
+            {
+                "data": [
+                    {"id": "grok-4"},
+                    {"id": "grok-3-mini"},
+                    {"id": "grok-4-fast"},
+                    {"id": "grok-2-image-1212"},
+                ]
+            },
+        )
+
+    def fake_post(url, params=None, headers=None, json=None, timeout=None):
+        assert url == "https://api.x.ai/v1/chat/completions"
+        assert (headers or {}).get("Authorization") == "Bearer xai-SecretGrokKey9988"
+        user_txt = json["messages"][1]["content"]
+        if 'Return {"ok": true}' in user_txt:
+            return FakeResp(200, {"choices": [{"message": {"content": '{"ok": true}'}}]})
+        return FakeResp(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": __import__("json").dumps(
+                                {
+                                    "matches": [
+                                        {
+                                            "channel_id": ch["id"],
+                                            "epg_key": "default::10101.gracenote2epg",
+                                            "confidence": 0.96,
+                                            "reason": "San Diego ABC 10 matches KGTV",
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr("app.ai_match_service.requests.get", fake_get)
+    monkeypatch.setattr("app.ai_match_service.requests.post", fake_post)
+
+    # 1. Load Available Models filters image models and sorts fast/mini first
+    m_res = client.post("/api/m3u/ai-config/models", json={"provider": "grok"})
+    assert m_res.status_code == 200
+    assert [m["id"] for m in m_res.json()["models"]] == ["grok-3-mini", "grok-4-fast", "grok-4"]
+
+    # 2. Test connectivity
+    t_res = client.post("/api/m3u/ai-config/test")
+    assert t_res.status_code == 200
+    assert t_res.json()["ok"] is True
+
+    # 3. Run AI match & apply -> automatically enables matched channel
+    run_res = client.post(
+        "/api/m3u/ai-match",
+        json={"source_id": "grok-src", "profile_ids": ["default"], "dry_run": False},
+    )
+    assert run_res.status_code == 200
+    assert run_res.json()["applied_count"] == 1
+    ch_after = client.get("/api/m3u/channels?source_id=grok-src").json()["channels"][0]
+    assert ch_after["epg_channel_id"] == "10101.gracenote2epg"
+    assert ch_after["enabled"] is True
+
+
 
 
 

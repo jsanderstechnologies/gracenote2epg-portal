@@ -1081,20 +1081,36 @@ class Database:
     def get_ai_match_config(self, include_secret: bool = False) -> Dict[str, Any]:
         raw = self.get_kv("ai_match_config")
         env_provider = os.environ.get("AI_PROVIDER", "").strip().lower()
+        if env_provider == "xai":
+            env_provider = "grok"
         env_gemini = os.environ.get("GEMINI_API_KEY", "").strip()
+        env_grok = os.environ.get("XAI_API_KEY", "").strip()
         env_openai = os.environ.get("OPENAI_API_KEY", "").strip()
         env_base_url = os.environ.get("AI_BASE_URL", "").strip()
         env_model = os.environ.get("AI_MODEL", "").strip()
 
-        default_provider = env_provider if env_provider in ("gemini", "openai", "openai_compatible") else (
-            "openai" if (env_openai and not env_gemini) else "gemini"
-        )
-        default_key = env_gemini if default_provider == "gemini" else env_openai
-        default_model = env_model or (
-            "gemini-3.5-flash-lite"
+        valid_providers = ("gemini", "grok", "openai", "openai_compatible")
+        if env_provider in valid_providers:
+            default_provider = env_provider
+        elif env_grok and not env_gemini and not env_openai:
+            default_provider = "grok"
+        elif env_openai and not env_gemini:
+            default_provider = "openai"
+        else:
+            default_provider = "gemini"
+
+        default_key = (
+            env_gemini
             if default_provider == "gemini"
-            else ("gpt-4o-mini" if default_provider == "openai" else "llama3.2")
+            else (env_grok if default_provider == "grok" else env_openai)
         )
+        default_models = {
+            "gemini": "gemini-3.5-flash-lite",
+            "grok": "grok-3-mini",
+            "openai": "gpt-4o-mini",
+            "openai_compatible": "llama3.2",
+        }
+        default_model = env_model or default_models[default_provider]
 
         cfg: Dict[str, Any] = {
             "provider": default_provider,
@@ -1109,12 +1125,14 @@ class Database:
                 data = json.loads(raw)
                 if isinstance(data, dict):
                     prov = str(data.get("provider") or default_provider).strip().lower()
-                    if prov not in ("gemini", "openai", "openai_compatible"):
+                    if prov == "xai":
+                        prov = "grok"
+                    if prov not in valid_providers:
                         prov = "gemini"
                     cfg["provider"] = prov
                     cfg["api_key"] = str(data.get("api_key") or "")
                     cfg["base_url"] = str(data.get("base_url") or "").strip()
-                    cfg["model"] = str(data.get("model") or default_model).strip() or default_model
+                    cfg["model"] = str(data.get("model") or default_models[prov]).strip() or default_models[prov]
                     try:
                         mc = float(data.get("min_confidence", 0.75))
                         cfg["min_confidence"] = max(0.5, min(0.99, round(mc, 2)))
@@ -1151,18 +1169,22 @@ class Database:
     def save_ai_match_config(self, updates: Dict[str, Any]) -> Dict[str, Any]:
         cur = self.get_ai_match_config(include_secret=True)
         prov = str(updates.get("provider", cur["provider"]) or "gemini").strip().lower()
-        if prov not in ("gemini", "openai", "openai_compatible"):
-            raise ValueError("provider must be 'gemini', 'openai', or 'openai_compatible'")
+        if prov == "xai":
+            prov = "grok"
+        if prov not in ("gemini", "grok", "openai", "openai_compatible"):
+            raise ValueError("provider must be 'gemini', 'grok', 'openai', or 'openai_compatible'")
 
         base_url = str(updates.get("base_url", cur["base_url"]) or "").strip().rstrip("/")
         if prov == "openai_compatible" and base_url and not base_url.startswith(("http://", "https://")):
             raise ValueError("base_url must start with http:// or https://")
 
-        default_model = (
-            "gemini-3.5-flash-lite"
-            if prov == "gemini"
-            else ("gpt-4o-mini" if prov == "openai" else "llama3.2")
-        )
+        default_models = {
+            "gemini": "gemini-3.5-flash-lite",
+            "grok": "grok-3-mini",
+            "openai": "gpt-4o-mini",
+            "openai_compatible": "llama3.2",
+        }
+        default_model = default_models[prov]
         model = str(updates.get("model", cur["model"]) or "").strip() or default_model
         if prov == "gemini" and model.startswith("models/"):
             model = model[len("models/") :]

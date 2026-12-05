@@ -1,4 +1,4 @@
-"""AI-assisted EPG channel matching service (Gemini, OpenAI, and local OpenAI-compatible/Ollama)."""
+"""AI-assisted EPG channel matching service (Gemini, xAI Grok, OpenAI, and local OpenAI-compatible/Ollama)."""
 
 from __future__ import annotations
 
@@ -312,8 +312,18 @@ def _call_llm_json(
             raise AiMatchError(f"Unexpected Gemini response format: {str(body)[:200]}") from exc
         return _extract_json_object(text)
 
-    # OpenAI or OpenAI-compatible (Ollama, LM Studio, OpenRouter, vLLM)
-    if provider == "openai":
+    # xAI Grok, OpenAI, or OpenAI-compatible (Ollama, LM Studio, OpenRouter, vLLM)
+    if provider == "xai":
+        provider = "grok"
+
+    if provider == "grok":
+        if not api_key:
+            raise AiMatchError(
+                "xAI Grok API key is not configured. Add your API key in AI Matching Settings (or set XAI_API_KEY)."
+            )
+        endpoint = "https://api.x.ai/v1/chat/completions"
+        model = model or "grok-3-mini"
+    elif provider == "openai":
         if not api_key:
             raise AiMatchError(
                 "OpenAI API key is not configured. Add your API key in AI Matching Settings."
@@ -355,8 +365,8 @@ def _call_llm_json(
         log_cb=log_cb,
         label=f"{provider} ({model})",
     )
-    # Some local OpenAI-compatible servers reject response_format; retry once without it
-    if resp.status_code == 400 and provider == "openai_compatible":
+    # Some servers/models reject response_format; retry once without it
+    if resp.status_code == 400 and provider in ("openai_compatible", "grok"):
         if log_cb:
             log_cb("warn", f"{model}: retrying without strict json_object response_format…")
         payload.pop("response_format", None)
@@ -458,6 +468,36 @@ def list_available_ai_models(override_config: Optional[Dict[str, Any]] = None) -
             return (is_flash, low)
 
         models.sort(key=_gemini_sort)
+        return {"provider": provider, "models": models}
+
+    if provider == "grok":
+        if not api_key:
+            raise AiMatchError("Enter your xAI Grok API key first to load available models.")
+        resp = requests.get(
+            "https://api.x.ai/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=20,
+        )
+        if resp.status_code >= 400:
+            detail = resp.text[:240].replace("\n", " ")
+            raise AiMatchError(f"xAI Grok models list error (HTTP {resp.status_code}): {detail}")
+        raw_models = (resp.json() or {}).get("data") or []
+        skip_terms = ("image", "imagine", "video", "embedding", "tts", "audio", "whisper")
+        for m in raw_models:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or "").strip()
+            low = mid.lower()
+            if not mid or any(t in low for t in skip_terms):
+                continue
+            models.append({"id": mid, "display_name": mid})
+
+        def _grok_sort(item: Dict[str, str]):
+            low = item["id"].lower()
+            prio = 0 if ("fast" in low or "mini" in low) else 1
+            return (prio, low)
+
+        models.sort(key=_grok_sort)
         return {"provider": provider, "models": models}
 
     if provider == "openai":
