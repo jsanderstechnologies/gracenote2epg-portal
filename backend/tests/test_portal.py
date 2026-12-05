@@ -1540,7 +1540,7 @@ http://iptv.local/skip.ts
         json={
             "provider": "gemini",
             "api_key": "AIzaSecretTestKey9876",
-            "model": "gemini-2.5-flash",
+            "model": "gemini-3.5-flash-lite",
             "min_confidence": 0.75,
             "batch_size": 20,
         },

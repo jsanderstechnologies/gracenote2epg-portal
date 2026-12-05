@@ -978,7 +978,7 @@ class Database:
         )
         default_key = env_gemini if default_provider == "gemini" else env_openai
         default_model = env_model or (
-            "gemini-2.5-flash"
+            "gemini-3.5-flash-lite"
             if default_provider == "gemini"
             else ("gpt-4o-mini" if default_provider == "openai" else "llama3.2")
         )
@@ -1046,11 +1046,13 @@ class Database:
             raise ValueError("base_url must start with http:// or https://")
 
         default_model = (
-            "gemini-2.5-flash"
+            "gemini-3.5-flash-lite"
             if prov == "gemini"
             else ("gpt-4o-mini" if prov == "openai" else "llama3.2")
         )
         model = str(updates.get("model", cur["model"]) or "").strip() or default_model
+        if prov == "gemini" and model.startswith("models/"):
+            model = model[len("models/") :]
 
         if updates.get("clear_api_key"):
             api_key = ""

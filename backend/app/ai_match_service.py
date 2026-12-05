@@ -172,11 +172,7 @@ def _call_llm_json(
             raise AiMatchError(
                 "Gemini API key is not configured. Add your API key in AI Matching Settings."
             )
-        model = model or "gemini-2.5-flash"
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent"
-        )
+        model = (model or "gemini-3.5-flash-lite").removeprefix("models/")
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -185,12 +181,33 @@ def _call_llm_json(
                 "responseMimeType": "application/json",
             },
         }
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent"
+        )
         resp = requests.post(
             url,
             params={"key": api_key},
             json=payload,
             timeout=timeout,
         )
+        # If Google deprecated the saved model and suggests a replacement in the 404 message, retry once
+        if resp.status_code == 404:
+            m_repl = re.search(r"use\s+models/([A-Za-z0-9._-]+)", resp.text or "")
+            fallback_model = m_repl.group(1) if m_repl else (
+                "gemini-3.5-flash-lite" if model != "gemini-3.5-flash-lite" else ""
+            )
+            if fallback_model and fallback_model != model:
+                url2 = (
+                    f"https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{fallback_model}:generateContent"
+                )
+                resp = requests.post(
+                    url2,
+                    params={"key": api_key},
+                    json=payload,
+                    timeout=timeout,
+                )
         if resp.status_code >= 400:
             detail = resp.text[:240].replace("\n", " ")
             raise AiMatchError(f"Gemini API error (HTTP {resp.status_code}): {detail}")

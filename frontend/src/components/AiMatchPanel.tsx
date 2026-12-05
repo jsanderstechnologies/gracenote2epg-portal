@@ -34,7 +34,7 @@ interface AiMatchPanelProps {
 }
 
 const DEFAULT_MODELS: Record<AiMatchConfig['provider'], string> = {
-  gemini: 'gemini-2.5-flash',
+  gemini: 'gemini-3.5-flash-lite',
   openai: 'gpt-4o-mini',
   openai_compatible: 'llama3.2',
 };
@@ -55,7 +55,7 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
   const [provider, setProvider] = useState<AiMatchConfig['provider']>('gemini');
   const [apiKey, setApiKey] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
-  const [model, setModel] = useState('gemini-2.5-flash');
+  const [model, setModel] = useState('gemini-3.5-flash-lite');
   const [minConfidence, setMinConfidence] = useState(0.75);
   const [batchSize, setBatchSize] = useState(20);
   const [showSettings, setShowSettings] = useState(false);
