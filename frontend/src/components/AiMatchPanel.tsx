@@ -203,8 +203,10 @@ export const AiMatchPanel: React.FC<AiMatchPanelProps> = ({
           );
         } else {
           notify(
-            'success',
-            `AI found ${res.suggestions.length} match suggestion(s) from ${res.processed} unmatched channel(s). Review & apply below.`
+            res.warning ? 'info' : 'success',
+            res.warning
+              ? `AI found ${res.suggestions.length} match(es) before pausing (${res.warning})`
+              : `AI found ${res.suggestions.length} match suggestion(s) from ${res.processed} unmatched channel(s). Review & apply below.`
           );
         }
       } else {

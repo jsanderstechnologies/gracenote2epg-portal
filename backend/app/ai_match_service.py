@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import json
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -159,13 +160,63 @@ def _extract_json_object(raw_text: str) -> Dict[str, Any]:
     raise AiMatchError(f"AI provider did not return valid JSON (got: {cleaned[:180]})")
 
 
+RETRYABLE_HTTP_STATUSES = {429, 500, 502, 503, 504}
+GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
+
+
+def _retry_sleep_seconds(resp: Optional[requests.Response], attempt: int) -> float:
+    if resp is not None:
+        ra = resp.headers.get("Retry-After")
+        if ra:
+            try:
+                return max(0.5, min(float(ra), 15.0))
+            except ValueError:
+                pass
+    return min(1.5 * (2**attempt), 8.0)
+
+
+def _post_with_retry(
+    url: str,
+    *,
+    params: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    json_payload: Dict[str, Any],
+    timeout: int = 60,
+    max_attempts: int = 4,
+) -> requests.Response:
+    """POST with exponential backoff on transient 429/5xx spikes."""
+    last_resp: Optional[requests.Response] = None
+    last_exc: Optional[Exception] = None
+    for attempt in range(max_attempts):
+        try:
+            resp = requests.post(
+                url,
+                params=params,
+                headers=headers,
+                json=json_payload,
+                timeout=timeout,
+            )
+            last_resp = resp
+            if resp.status_code not in RETRYABLE_HTTP_STATUSES:
+                return resp
+            if attempt < max_attempts - 1:
+                time.sleep(_retry_sleep_seconds(resp, attempt))
+        except requests.RequestException as exc:
+            last_exc = exc
+            if attempt < max_attempts - 1:
+                time.sleep(min(1.5 * (2**attempt), 6.0))
+    if last_resp is not None:
+        return last_resp
+    raise AiMatchError(f"AI network request failed after {max_attempts} attempts: {last_exc}")
+
+
 def _call_llm_json(
     cfg: Dict[str, Any],
     system_prompt: str,
     user_prompt: str,
     timeout: int = 60,
 ) -> Dict[str, Any]:
-    """Call Gemini, OpenAI, or an OpenAI-compatible endpoint (Ollama/LM Studio/OpenRouter)."""
+    """Call Gemini, OpenAI, or an OpenAI-compatible endpoint with automatic 503/429 retry."""
     provider = cfg.get("provider", "gemini")
     api_key = (cfg.get("api_key") or "").strip()
     model = (cfg.get("model") or "").strip()
@@ -189,29 +240,42 @@ def _call_llm_json(
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model}:generateContent"
         )
-        resp = requests.post(
+        resp = _post_with_retry(
             url,
             params={"key": api_key},
-            json=payload,
+            json_payload=payload,
             timeout=timeout,
+            max_attempts=4,
         )
-        # If Google deprecated the saved model and suggests a replacement in the 404 message, retry once
-        if resp.status_code == 404:
-            m_repl = re.search(r"use\s+models/([A-Za-z0-9._-]+)", resp.text or "")
-            fallback_model = m_repl.group(1) if m_repl else (
-                "gemini-3.5-flash-lite" if model != "gemini-3.5-flash-lite" else ""
-            )
-            if fallback_model and fallback_model != model:
+        # If deprecated (404) or persistently overloaded (503), try suggested / sibling flash models
+        if resp.status_code in (404, 503):
+            fallbacks: List[str] = []
+            if resp.status_code == 404:
+                m_repl = re.search(r"use\s+models/([A-Za-z0-9._-]+)", resp.text or "")
+                if m_repl:
+                    fallbacks.append(m_repl.group(1))
+            for fm in GEMINI_FALLBACK_MODELS:
+                if fm != model and fm not in fallbacks:
+                    fallbacks.append(fm)
+            for fb_model in fallbacks:
                 url2 = (
                     f"https://generativelanguage.googleapis.com/v1beta/models/"
-                    f"{fallback_model}:generateContent"
+                    f"{fb_model}:generateContent"
                 )
-                resp = requests.post(
+                resp2 = _post_with_retry(
                     url2,
                     params={"key": api_key},
-                    json=payload,
+                    json_payload=payload,
                     timeout=timeout,
+                    max_attempts=2,
                 )
+                if resp2.status_code < 400:
+                    resp = resp2
+                    break
+                # Keep original 503 error if fallback was simply 404 (not available to this key)
+                if resp.status_code == 404 and resp2.status_code != 404:
+                    resp = resp2
+
         if resp.status_code >= 400:
             detail = resp.text[:240].replace("\n", " ")
             raise AiMatchError(f"Gemini API error (HTTP {resp.status_code}): {detail}")
@@ -257,11 +321,23 @@ def _call_llm_json(
         ],
         "response_format": {"type": "json_object"},
     }
-    resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+    resp = _post_with_retry(
+        endpoint,
+        headers=headers,
+        json_payload=payload,
+        timeout=timeout,
+        max_attempts=4,
+    )
     # Some local OpenAI-compatible servers reject response_format; retry once without it
     if resp.status_code == 400 and provider == "openai_compatible":
         payload.pop("response_format", None)
-        resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+        resp = _post_with_retry(
+            endpoint,
+            headers=headers,
+            json_payload=payload,
+            timeout=timeout,
+            max_attempts=2,
+        )
 
     if resp.status_code >= 400:
         detail = resp.text[:240].replace("\n", " ")
@@ -628,6 +704,8 @@ def ai_match_m3u_channels(
     ch_by_id = {ch["id"]: ch for ch in to_process}
     suggestions: List[Dict[str, Any]] = []
     seen_channel_ids: set[int] = set()
+    batch_warning = ""
+    processed_count = 0
 
     for start in range(0, len(to_process), batch_size):
         batch = to_process[start : start + batch_size]
@@ -677,17 +755,28 @@ def ai_match_m3u_channels(
             batch_payload.append(item)
 
         if not batch_payload:
+            processed_count += len(batch)
             continue
 
         prompt_obj: Dict[str, Any] = {"channels": batch_payload}
         if use_shared_catalog:
             prompt_obj["epg_catalog"] = shared_catalog_compact
 
-        llm_resp = _call_llm_json(
-            cfg,
-            system_prompt=SYSTEM_PROMPT,
-            user_prompt=json.dumps(prompt_obj, ensure_ascii=False),
-        )
+        try:
+            llm_resp = _call_llm_json(
+                cfg,
+                system_prompt=SYSTEM_PROMPT,
+                user_prompt=json.dumps(prompt_obj, ensure_ascii=False),
+            )
+        except AiMatchError as exc:
+            # If earlier batches already produced suggestions, preserve them and surface a warning!
+            if suggestions:
+                batch_warning = (
+                    f"Stopped early after {processed_count}/{len(to_process)} channels: {exc}"
+                )
+                break
+            raise
+        processed_count += len(batch)
 
         raw_matches = llm_resp.get("matches")
         if not isinstance(raw_matches, list):
@@ -755,11 +844,12 @@ def ai_match_m3u_channels(
         "model": cfg["model"],
         "dry_run": dry_run,
         "total_eligible": total_eligible,
-        "processed": len(to_process),
+        "processed": processed_count,
         "already_mapped": already_mapped,
         "truncated": truncated,
         "suggestions_count": len(suggestions),
         "applied_count": applied_count,
+        "warning": batch_warning,
         "suggestions": suggestions,
     }
 

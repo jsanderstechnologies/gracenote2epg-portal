@@ -391,6 +391,7 @@ export interface AiMatchRunResponse {
   truncated: boolean;
   suggestions_count: number;
   applied_count: number;
+  warning?: string;
   suggestions: AiMatchSuggestion[];
   summary: M3uCombinedSummary;
 }
