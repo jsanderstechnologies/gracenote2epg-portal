@@ -135,6 +135,7 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
   const [sourceFilter, setSourceFilter] = useState('');
   const [groupFilter, setGroupFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'mapped' | 'unmapped' | 'disabled'>('all');
+  const [showDisabledGroups, setShowDisabledGroups] = useState(false);
   const [sortBy, setSortBy] = useState<'chno_asc' | 'chno_desc' | 'name_asc' | 'playlist'>('chno_asc');
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
@@ -227,6 +228,7 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
           group: groupFilter || undefined,
           status: statusFilter,
           q: search || undefined,
+          include_disabled_groups: showDisabledGroups,
         }),
         api.listM3uGroups(sourceFilter || undefined),
       ]);
@@ -237,6 +239,9 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
       }
       setChannels(chRes.channels);
       setGroups(chRes.groups);
+      if (groupFilter && !chRes.groups.includes(groupFilter)) {
+        setGroupFilter('');
+      }
       setGroupItems(grpRes.groups);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load M3U data');
@@ -253,7 +258,7 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
     setPage(1);
     const timer = setTimeout(loadAll, 150);
     return () => clearTimeout(timer);
-  }, [sourceFilter, groupFilter, statusFilter, search]);
+  }, [sourceFilter, groupFilter, statusFilter, search, showDisabledGroups]);
 
   const epgLookup = useMemo(() => {
     const map = new Map<string, EpgChannel>();
@@ -541,7 +546,7 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
   );
 
   const enabledGroupChannelsCount = useMemo(
-    () => enabledGroupItems.reduce((acc, g) => acc + g.enabled_count, 0),
+    () => enabledGroupItems.reduce((acc, g) => acc + g.total_count, 0),
     [enabledGroupItems]
   );
 
@@ -590,15 +595,26 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
 
   const handleToggleChannel = async (ch: M3uChannel) => {
     const isMapped = Boolean(ch.epg_profile_id && ch.epg_channel_id);
-    if (!ch.enabled && !isMapped) {
-      notify('info', 'Assign an EPG channel first to enable this channel.');
-      return;
-    }
+    const nextEnabled = !ch.enabled;
     try {
-      const res = await api.updateM3uChannel(ch.id, { enabled: !ch.enabled });
+      const res = await api.updateM3uChannel(ch.id, { enabled: nextEnabled });
       setChannels((prev) => prev.map((c) => (c.id === ch.id ? res.channel : c)));
       setSummary(res.summary);
+      if (res.auto_matched && res.channel.epg_profile_id) {
+        notify(
+          'success',
+          `Auto-matched & enabled "${res.channel.custom_name || res.channel.name}" → ${res.channel.epg_profile_id}`
+        );
+      }
     } catch (err) {
+      if (nextEnabled && !isMapped) {
+        notify(
+          'info',
+          `No automatic EPG match found for "${ch.custom_name || ch.name}" — pick an EPG channel to enable it`
+        );
+        openEpgPicker(ch);
+        return;
+      }
       notify('error', err instanceof Error ? err.message : 'Update failed');
     }
   };
@@ -1530,10 +1546,22 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="text-slate-400">
-                Showing <strong className="text-white">{pagedChannels.length}</strong> of{' '}
-                <strong className="text-white">{channels.length}</strong> matching channel(s)
-              </span>
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="text-slate-400">
+                  Showing <strong className="text-white">{pagedChannels.length}</strong> of{' '}
+                  <strong className="text-white">{channels.length}</strong> channel(s)
+                  {!showDisabledGroups && ' in enabled groups'}
+                </span>
+                <label className="inline-flex items-center gap-1.5 text-slate-400 hover:text-slate-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={showDisabledGroups}
+                    onChange={(e) => setShowDisabledGroups(e.target.checked)}
+                    className="rounded border-slate-600 bg-slate-950 text-sky-500 cursor-pointer"
+                  />
+                  <span>Show disabled groups</span>
+                </label>
+              </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   onClick={() => handleBulkAction('enable')}
@@ -1625,16 +1653,15 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                         <input
                           type="checkbox"
                           checked={ch.enabled}
-                          disabled={!isMapped}
                           title={
                             isMapped
                               ? ch.enabled
                                 ? 'Disable channel'
                                 : 'Enable channel'
-                              : 'Assign an EPG channel first to enable'
+                              : 'Enable & auto-match EPG (or pick EPG manually if no match is found)'
                           }
                           onChange={() => handleToggleChannel(ch)}
-                          className="rounded border-slate-600 bg-slate-900 text-sky-500 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                          className="rounded border-slate-600 bg-slate-900 text-sky-500 cursor-pointer"
                         />
                       </td>
                       <td className="px-3 py-2.5 font-mono text-sky-300 font-semibold">

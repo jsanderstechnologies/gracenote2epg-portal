@@ -407,12 +407,14 @@ export const api = {
     group?: string;
     status?: string;
     q?: string;
+    include_disabled_groups?: boolean;
   } = {}) => {
     const qs = new URLSearchParams();
     if (params.source_id) qs.set('source_id', params.source_id);
     if (params.group) qs.set('group', params.group);
     if (params.status) qs.set('status', params.status);
     if (params.q) qs.set('q', params.q);
+    if (params.include_disabled_groups) qs.set('include_disabled_groups', 'true');
     return request<{
       total: number;
       filtered: number;
@@ -433,7 +435,7 @@ export const api = {
       epg_channel_id?: string;
     }
   ) =>
-    request<{ channel: M3uChannel; summary: M3uCombinedSummary }>(
+    request<{ channel: M3uChannel; auto_matched?: boolean; summary: M3uCombinedSummary }>(
       `/api/m3u/channels/${channelId}`,
       { method: 'PUT', body: JSON.stringify(payload) }
     ),

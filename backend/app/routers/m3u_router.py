@@ -27,6 +27,7 @@ from ..auth import require_auth, require_xmltv_access
 from ..database import get_db
 from ..m3u_service import (
     auto_match_m3u_channels,
+    auto_match_single_channel,
     create_or_update_m3u_source,
     create_or_update_stalker_source,
     delete_m3u_source,
@@ -337,12 +338,32 @@ def list_channels(
     group: str = Query(default=""),
     status: str = Query(default="all"),  # all | mapped | unmapped | disabled
     q: str = Query(default=""),
+    include_disabled_groups: bool = Query(default=False),
 ):
-    all_ch = get_db().list_m3u_channels(source_id=source_id)
+    db = get_db()
+    all_ch = db.list_m3u_channels(source_id=source_id)
+
+    disabled_by_source: Dict[str, set[str]] = {}
+    if not include_disabled_groups:
+        for src in db.list_m3u_sources():
+            d_list = (src.get("source_config") or {}).get("disabled_groups") or []
+            disabled_by_source[src["id"]] = {str(g).strip() for g in d_list if str(g).strip()}
+
+    visible_pool = []
+    for ch in all_ch:
+        ch_group = (
+            (ch.get("custom_group") or "").strip()
+            or (ch.get("group_title") or "").strip()
+            or "Uncategorized"
+        )
+        if not include_disabled_groups and ch_group in disabled_by_source.get(ch["source_id"], set()):
+            continue
+        visible_pool.append(ch)
+
     groups = sorted(
         {
             (c.get("custom_group") or c.get("group_title") or "").strip()
-            for c in all_ch
+            for c in visible_pool
             if (c.get("custom_group") or c.get("group_title") or "").strip()
         }
     )
@@ -350,7 +371,7 @@ def list_channels(
     q_low = q.strip().lower()
     grp = group.strip()
     filtered = []
-    for ch in all_ch:
+    for ch in visible_pool:
         is_mapped = bool(ch.get("epg_profile_id") and ch.get("epg_channel_id"))
         if status == "mapped" and not is_mapped:
             continue
@@ -381,7 +402,7 @@ def list_channels(
     ordered = sort_m3u_channels_by_number(filtered)
 
     return {
-        "total": len(all_ch),
+        "total": len(visible_pool),
         "filtered": len(ordered),
         "groups": groups,
         "channels": ordered,
@@ -401,19 +422,27 @@ def update_channel(channel_id: int, payload: M3uChannelUpdateRequest):
     if pid:
         if not db.get_profile(pid):
             raise HTTPException(status_code=400, detail=f"EPG profile '{pid}' not found")
-    # Reject explicit attempt to enable a channel without an EPG assignment
+    auto_matched = False
+    # When enabling an unmapped channel, try automatic EPG matching first;
+    # only enable if an EPG channel is found (or explicitly supplied).
     if updates.get("enabled") is True:
         eff_pid = updates["epg_profile_id"] if "epg_profile_id" in updates else existing.get("epg_profile_id")
         eff_ecid = updates["epg_channel_id"] if "epg_channel_id" in updates else existing.get("epg_channel_id")
         if not ((eff_pid or "").strip() and (eff_ecid or "").strip()):
-            raise HTTPException(
-                status_code=400,
-                detail="Channel can only be enabled when assigned to an EPG.",
-            )
+            matched_epg = auto_match_single_channel(channel_id)
+            if matched_epg:
+                updates["epg_profile_id"] = matched_epg[0]
+                updates["epg_channel_id"] = matched_epg[1]
+                auto_matched = True
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No automatic EPG match found. Assign an EPG channel to enable this channel.",
+                )
     updated = db.update_m3u_channel(channel_id, updates)
     if not updated:
         raise HTTPException(status_code=404, detail=f"Channel {channel_id} not found")
-    return {"channel": updated, "summary": get_combined_summary()}
+    return {"channel": updated, "auto_matched": auto_matched, "summary": get_combined_summary()}
 
 
 @api_router.post("/channels/{channel_id}/test-stream")

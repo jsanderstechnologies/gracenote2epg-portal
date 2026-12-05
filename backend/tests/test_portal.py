@@ -1256,8 +1256,15 @@ http://iptv.local/espn.ts
     assert data["enabled_groups_scanned"] == 1
     assert data["matched"] == 1
 
+    # Verify default channel list hides disabled "Sports" group; include_disabled_groups=true reveals it
+    vis_chs = client.get("/api/m3u/channels?source_id=manual-iptv").json()
+    assert [c["name"] for c in vis_chs["channels"]] == ["KGTV HD"]
+    assert vis_chs["groups"] == ["Locals"]
+
     # Verify KGTV is mapped and ESPN (in disabled Sports group) remained unmapped
-    chs = client.get("/api/m3u/channels?source_id=manual-iptv").json()["channels"]
+    chs = client.get(
+        "/api/m3u/channels?source_id=manual-iptv&include_disabled_groups=true"
+    ).json()["channels"]
     kgtv = next(c for c in chs if "KGTV" in c["name"])
     espn = next(c for c in chs if "ESPN" in c["name"])
     assert kgtv["epg_profile_id"] == "default"
@@ -1552,7 +1559,9 @@ http://iptv.local/skip.ts
     assert saved.json()["api_key_preview"] == "AIza…9876"
 
     # Mock Gemini POST responses
-    chs = client.get("/api/m3u/channels?source_id=ai-src").json()["channels"]
+    chs = client.get(
+        "/api/m3u/channels?source_id=ai-src&include_disabled_groups=true"
+    ).json()["channels"]
     abc_ch = next(c for c in chs if "Wichita" in c["name"])
     tcm_ch = next(c for c in chs if "Turner" in c["name"])
     skip_ch = next(c for c in chs if "Skipped" in c["name"])
@@ -2028,10 +2037,26 @@ http://iptv.local/mystery.ts
     espn = next(c for c in chs if "ESPN" in c["name"])
     mystery = next(c for c in chs if "Mystery" in c["name"])
 
-    # 2. Attempting to enable an unmapped channel directly returns 400 and stays disabled
+    # 2. Enabling an unmapped channel with NO EPG match returns 400 and stays disabled
     bad_en = client.put(f"/api/m3u/channels/{mystery['id']}", json={"enabled": True})
     assert bad_en.status_code == 400
     assert "EPG" in bad_en.json()["detail"]
+
+    # 2b. Enabling an unmapped channel that CAN auto-match automatically maps & enables it!
+    auto_en = client.put(f"/api/m3u/channels/{kgtv['id']}", json={"enabled": True})
+    assert auto_en.status_code == 200
+    assert auto_en.json()["auto_matched"] is True
+    assert auto_en.json()["channel"]["enabled"] is True
+    assert auto_en.json()["channel"]["epg_channel_id"] == "10101.gracenote2epg"
+
+    # Clear KGTV mapping again so bulk & full auto-match checks below start clean
+    assert (
+        client.put(
+            f"/api/m3u/channels/{kgtv['id']}",
+            json={"epg_profile_id": None, "epg_channel_id": ""},
+        ).status_code
+        == 200
+    )
 
     # 3. Bulk enable while all are unmapped enables 0 channels
     bulk_none = client.post(
