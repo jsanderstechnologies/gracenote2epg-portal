@@ -12,6 +12,12 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
+from ..ai_match_service import (
+    AiMatchError,
+    ai_match_m3u_channels,
+    apply_ai_matches,
+    test_ai_connection,
+)
 from ..auth import require_auth, require_xmltv_access
 from ..database import get_db
 from ..m3u_service import (
@@ -121,6 +127,36 @@ class M3uOutputConfigRequest(BaseModel):
     use_epg_logo: bool = True
     epg_name_style: str = "clean"
     auto_match_on_import: bool = True
+
+
+class AiMatchConfigRequest(BaseModel):
+    provider: str = "gemini"
+    api_key: Optional[str] = None
+    clear_api_key: bool = False
+    base_url: str = ""
+    model: str = ""
+    min_confidence: float = 0.75
+    batch_size: int = 20
+
+
+class AiMatchRunRequest(BaseModel):
+    source_id: Optional[str] = None
+    profile_ids: Optional[List[str]] = None
+    groups: Optional[List[str]] = None
+    overwrite_existing: bool = False
+    dry_run: bool = True
+    min_confidence: Optional[float] = None
+    max_channels: int = 100
+
+
+class AiMatchApplyItem(BaseModel):
+    channel_id: int
+    epg_profile_id: str
+    epg_channel_id: str
+
+
+class AiMatchApplyRequest(BaseModel):
+    matches: List[AiMatchApplyItem]
 
 
 # ----- Authenticated Management API -----
@@ -416,6 +452,56 @@ def run_auto_match(payload: AutoMatchRequest):
         groups=payload.groups,
     )
     return {**result, "summary": get_combined_summary()}
+
+
+@api_router.get("/ai-config")
+def get_ai_config():
+    return get_db().get_ai_match_config(include_secret=False)
+
+
+@api_router.put("/ai-config")
+def put_ai_config(payload: AiMatchConfigRequest):
+    try:
+        return get_db().save_ai_match_config(payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@api_router.post("/ai-config/test")
+async def test_ai_config(payload: Optional[AiMatchConfigRequest] = None):
+    try:
+        override = payload.model_dump() if payload is not None else None
+        return await run_in_threadpool(test_ai_connection, override)
+    except AiMatchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"AI connection test failed: {exc}") from exc
+
+
+@api_router.post("/ai-match")
+async def run_ai_match(payload: AiMatchRunRequest):
+    try:
+        result = await run_in_threadpool(
+            ai_match_m3u_channels,
+            payload.source_id or None,
+            payload.profile_ids,
+            payload.groups,
+            payload.overwrite_existing,
+            payload.dry_run,
+            payload.min_confidence,
+            payload.max_channels,
+        )
+        return {**result, "summary": get_combined_summary()}
+    except AiMatchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"AI matching failed: {exc}") from exc
+
+
+@api_router.post("/ai-match/apply")
+def apply_ai_match_suggestions(payload: AiMatchApplyRequest):
+    applied = apply_ai_matches([m.model_dump() for m in payload.matches])
+    return {"applied": applied, "summary": get_combined_summary()}
 
 
 @api_router.get("/epg-catalog")

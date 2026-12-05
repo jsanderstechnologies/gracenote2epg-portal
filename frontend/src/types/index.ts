@@ -357,6 +357,44 @@ export interface M3uOutputConfig {
   auto_match_on_import: boolean;
 }
 
+export interface AiMatchConfig {
+  provider: 'gemini' | 'openai' | 'openai_compatible';
+  base_url: string;
+  model: string;
+  min_confidence: number;
+  batch_size: number;
+  has_api_key: boolean;
+  api_key_preview: string;
+}
+
+export interface AiMatchSuggestion {
+  channel_id: number;
+  channel_name: string;
+  channel_group: string;
+  source_name: string;
+  epg_profile_id: string;
+  epg_channel_id: string;
+  epg_display: string;
+  epg_channel_number: string;
+  confidence: number;
+  reason: string;
+  applied: boolean;
+}
+
+export interface AiMatchRunResponse {
+  provider: string;
+  model: string;
+  dry_run: boolean;
+  total_eligible: number;
+  processed: number;
+  already_mapped: number;
+  truncated: boolean;
+  suggestions_count: number;
+  applied_count: number;
+  suggestions: AiMatchSuggestion[];
+  summary: M3uCombinedSummary;
+}
+
 export interface ChannelStreamProbeResult {
   ok: boolean;
   is_stalker: boolean;

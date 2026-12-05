@@ -27,8 +27,10 @@ import {
   PlugZap,
   FolderKanban,
   Play,
+  Sparkles,
 } from 'lucide-react';
 import { api, copyToClipboard, formatDateTime } from '../api/client';
+import { AiMatchPanel } from '../components/AiMatchPanel';
 import { XtreamCard } from '../components/XtreamCard';
 import type {
   EpgCatalogProfile,
@@ -154,8 +156,9 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
   const [groupViewFilter, setGroupViewFilter] = useState<'all' | 'enabled' | 'disabled'>('all');
   const [togglingGroups, setTogglingGroups] = useState(false);
 
-  // Auto-Match Panel
+  // Auto-Match & AI Match Panels
   const [showAutoMatch, setShowAutoMatch] = useState(false);
+  const [showAiMatch, setShowAiMatch] = useState(false);
   const [selectedProfiles, setSelectedProfiles] = useState<string[]>([]);
   const [autoMatchGroup, setAutoMatchGroup] = useState('');
   const [matchByNumber, setMatchByNumber] = useState(true);
@@ -738,6 +741,17 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
             <Wand2 className="w-4 h-4" /> Auto-Match EPG
           </button>
           <button
+            onClick={() => setShowAiMatch((v) => !v)}
+            disabled={sources.length === 0}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition disabled:opacity-40 cursor-pointer ${
+              showAiMatch
+                ? 'border-fuchsia-400/60 bg-fuchsia-500/25 text-fuchsia-100'
+                : 'border-fuchsia-500/40 bg-fuchsia-500/10 hover:bg-fuchsia-500/20 text-fuchsia-200'
+            }`}
+          >
+            <Sparkles className="w-4 h-4 text-fuchsia-400" /> AI Match
+          </button>
+          <button
             onClick={() => openAddModal('stalker')}
             className="inline-flex items-center gap-1.5 rounded-xl border border-violet-500/40 bg-violet-500/15 hover:bg-violet-500/25 px-3.5 py-2 text-xs font-semibold text-violet-200 transition cursor-pointer"
           >
@@ -1173,19 +1187,46 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                   <strong className="text-emerald-300">{enabledGroupItems.length}</strong> of{' '}
                   <strong>{groupItems.length}</strong> group(s) enabled ({enabledGroupChannelsCount} enabled ch)
                 </span>
-                <button
-                  type="button"
-                  disabled={busy || enabledGroupChannelsCount === 0}
-                  onClick={() => handleRunAutoMatch(null)}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 px-3.5 py-2 text-xs font-semibold text-slate-950 cursor-pointer"
-                >
-                  {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
-                  Run Auto-Match on Enabled Groups ({enabledGroupChannelsCount} ch)
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy || enabledGroupChannelsCount === 0}
+                    onClick={() => setShowAiMatch((v) => !v)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-fuchsia-500/40 bg-fuchsia-500/15 hover:bg-fuchsia-500/25 disabled:opacity-40 px-3.5 py-2 text-xs font-semibold text-fuchsia-200 cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-fuchsia-400" />
+                    AI Match Unmatched
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || enabledGroupChannelsCount === 0}
+                    onClick={() => handleRunAutoMatch(null)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 px-3.5 py-2 text-xs font-semibold text-slate-950 cursor-pointer"
+                  >
+                    {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
+                    Run Auto-Match on Enabled Groups ({enabledGroupChannelsCount} ch)
+                  </button>
+                </div>
               </div>
             </div>
           )}
         </section>
+      )}
+
+      {/* AI-Assisted EPG Matcher Panel */}
+      {showAiMatch && sources.length > 0 && (
+        <AiMatchPanel
+          sources={sources}
+          sourceFilter={sourceFilter}
+          onSourceFilterChange={setSourceFilter}
+          enabledGroups={enabledGroupItems}
+          catalog={catalog}
+          selectedProfiles={selectedProfiles}
+          onSelectedProfilesChange={setSelectedProfiles}
+          onClose={() => setShowAiMatch(false)}
+          onApplied={loadAll}
+          notify={notify}
+        />
       )}
 
       {/* Auto-Match Drawer */}

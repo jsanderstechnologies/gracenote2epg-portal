@@ -1486,6 +1486,177 @@ def test_stalker_empty_stream_param_recovery(client, monkeypatch):
     )
 
 
+def test_ai_epg_matching_config_preview_apply_and_backup(client, monkeypatch):
+    """End-to-end test for AI provider config, connectivity test, preview, hallucination guard, apply, and backup."""
+    epg_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="gracenote2epg">
+  <channel id="10101.gracenote2epg">
+    <display-name>10.1 KAKE</display-name>
+    <display-name>ABC</display-name>
+    <display-name>KAKE</display-name>
+    <display-name>10.1</display-name>
+  </channel>
+  <channel id="20202.gracenote2epg">
+    <display-name>256 TCM</display-name>
+    <display-name>Turner Classic Movies</display-name>
+    <display-name>TCM</display-name>
+    <display-name>256</display-name>
+  </channel>
+  <programme start="20261202200000 +0000" stop="20261202210000 +0000" channel="10101.gracenote2epg">
+    <title>Wichita News</title>
+  </programme>
+  <programme start="20261202200000 +0000" stop="20261202210000 +0000" channel="20202.gracenote2epg">
+    <title>Classic Film</title>
+  </programme>
+</tv>
+"""
+    profile_paths("default")["xmltv_file"].write_text(epg_xml, encoding="utf-8")
+
+    # Import playlist without rule auto-match containing tricky channel names + a disabled group
+    m3u = """#EXTM3U
+#EXTINF:-1 group-title="USA Locals",US: ABC 10 Wichita
+http://iptv.local/abc10.ts
+#EXTINF:-1 group-title="USA Movies",Turner Classic Movies FHD
+http://iptv.local/tcm.ts
+#EXTINF:-1 group-title="Disabled Group",Skipped Channel
+http://iptv.local/skip.ts
+"""
+    add = client.post(
+        "/api/m3u/sources/paste",
+        json={"id": "ai-src", "name": "AI Src", "content": m3u, "auto_match": False},
+    )
+    assert add.status_code == 201
+    assert (
+        client.post(
+            "/api/m3u/groups/toggle",
+            json={"groups": ["Disabled Group"], "enabled": False, "source_id": "ai-src"},
+        ).status_code
+        == 200
+    )
+
+    # Save Gemini AI config -> API key is masked on read and preserved when omitted
+    saved = client.put(
+        "/api/m3u/ai-config",
+        json={
+            "provider": "gemini",
+            "api_key": "AIzaSecretTestKey9876",
+            "model": "gemini-2.5-flash",
+            "min_confidence": 0.75,
+            "batch_size": 20,
+        },
+    )
+    assert saved.status_code == 200
+    assert saved.json()["has_api_key"] is True
+    assert "api_key" not in saved.json()
+    assert saved.json()["api_key_preview"] == "AIza…9876"
+
+    # Mock Gemini POST responses
+    chs = client.get("/api/m3u/channels?source_id=ai-src").json()["channels"]
+    abc_ch = next(c for c in chs if "Wichita" in c["name"])
+    tcm_ch = next(c for c in chs if "Turner" in c["name"])
+    skip_ch = next(c for c in chs if "Skipped" in c["name"])
+
+    class FakeAiResp:
+        def __init__(self, payload: dict):
+            self.status_code = 200
+            self.text = json.dumps(payload)
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def fake_post(url, params=None, headers=None, json=None, timeout=None):
+        assert "generativelanguage.googleapis.com" in url
+        assert (params or {}).get("key") == "AIzaSecretTestKey9876"
+        user_txt = json["contents"][0]["parts"][0]["text"]
+        if 'Return {"ok": true}' in user_txt:
+            return FakeAiResp({"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}]})
+        # Verify disabled group channel was NOT even sent to the LLM!
+        assert "Skipped Channel" not in user_txt
+        ai_out = {
+            "matches": [
+                {
+                    "channel_id": abc_ch["id"],
+                    "epg_key": "default::10101.gracenote2epg",
+                    "confidence": 0.94,
+                    "reason": "ABC 10 Wichita matches KAKE ABC 10.1",
+                },
+                {
+                    "channel_id": tcm_ch["id"],
+                    "epg_key": "default::20202.gracenote2epg",
+                    "confidence": 0.98,
+                    "reason": "Turner Classic Movies matches TCM",
+                },
+                # Low-confidence + hallucinated entries MUST be filtered out
+                {
+                    "channel_id": skip_ch["id"],
+                    "epg_key": "default::99999.gracenote2epg",
+                    "confidence": 0.99,
+                    "reason": "Hallucinated key & disabled channel",
+                },
+            ]
+        }
+        return FakeAiResp(
+            {"candidates": [{"content": {"parts": [{"text": __import__("json").dumps(ai_out)}]}}]}
+        )
+
+    monkeypatch.setattr("app.ai_match_service.requests.post", fake_post)
+
+    # 1. Test AI connectivity
+    t_res = client.post("/api/m3u/ai-config/test")
+    assert t_res.status_code == 200
+    assert t_res.json()["ok"] is True
+
+    # 2. Preview AI matches (dry_run=True) -> does not modify DB yet
+    prev = client.post(
+        "/api/m3u/ai-match",
+        json={"source_id": "ai-src", "profile_ids": ["default"], "dry_run": True},
+    )
+    assert prev.status_code == 200
+    pdata = prev.json()
+    assert pdata["processed"] == 2
+    assert pdata["suggestions_count"] == 2
+    assert pdata["applied_count"] == 0
+    assert client.get("/api/m3u/summary").json()["summary"]["mapped_channels_count"] == 0
+
+    # 3. Apply reviewed suggestions -> updates DB and combined /playlist.m3u
+    app_res = client.post(
+        "/api/m3u/ai-match/apply",
+        json={
+            "matches": [
+                {
+                    "channel_id": s["channel_id"],
+                    "epg_profile_id": s["epg_profile_id"],
+                    "epg_channel_id": s["epg_channel_id"],
+                }
+                for s in pdata["suggestions"]
+            ]
+        },
+    )
+    assert app_res.status_code == 200
+    assert app_res.json()["applied"] == 2
+    m3u_out = client.get("/playlist.m3u").text
+    assert ",KAKE (ABC)" in m3u_out
+    assert ",TCM (Turner Classic Movies)" in m3u_out
+    assert "Skipped Channel" not in m3u_out
+
+    # 4. Full portal backup & restore preserves AI config
+    backup_bytes = client.get("/api/backup/export").content
+    client.put("/api/m3u/ai-config", json={"provider": "openai", "clear_api_key": True})
+    assert client.get("/api/m3u/ai-config").json()["has_api_key"] is False
+    rest = client.post(
+        "/api/backup/restore",
+        files={"file": ("full.json", backup_bytes, "application/json")},
+        data={"mode": "merge"},
+    )
+    assert rest.status_code == 200
+    restored_ai = client.get("/api/m3u/ai-config").json()
+    assert restored_ai["provider"] == "gemini"
+    assert restored_ai["has_api_key"] is True
+    assert restored_ai["api_key_preview"] == "AIza…9876"
+
+
+
 
 
 

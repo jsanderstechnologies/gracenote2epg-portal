@@ -1,0 +1,637 @@
+"""AI-assisted EPG channel matching service (Gemini, OpenAI, and local OpenAI-compatible/Ollama)."""
+
+from __future__ import annotations
+
+import difflib
+import json
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+
+from .database import get_db
+from .m3u_service import (
+    COUNTRY_PREFIX_RE,
+    NOISE_WORDS_RE,
+    _callsign_variants,
+    _norm_chno,
+    format_epg_channel_name,
+)
+from .xmltv_service import browse_xmltv_channels
+
+ALIAS_EXPANSIONS: Dict[str, Tuple[str, ...]] = {
+    "tcm": ("turner", "classic", "movies"),
+    "fs1": ("fox", "sports", "1"),
+    "fs2": ("fox", "sports", "2"),
+    "hmm": ("hallmark", "mystery", "movies"),
+    "syfy": ("scifi", "sci", "fi"),
+    "scifi": ("syfy",),
+    "id": ("investigation", "discovery"),
+    "hgtv": ("home", "garden"),
+    "natgeo": ("national", "geographic"),
+    "ngc": ("national", "geographic"),
+    "fxm": ("fx", "movie"),
+    "cnni": ("cnn", "international"),
+    "nfl": ("nfl", "network"),
+    "mlb": ("mlb", "network"),
+    "nba": ("nba", "tv"),
+    "nhl": ("nhl", "network"),
+    "a&e": ("aetv", "arts", "entertainment"),
+    "aetv": ("a&e", "ae"),
+    "own": ("oprah", "winfrey"),
+    "cc": ("comedy", "central"),
+    "bbca": ("bbc", "america"),
+    "espn2": ("espn", "2"),
+    "espnu": ("espn", "u"),
+    "espnews": ("espn", "news"),
+    "sec": ("sec", "network"),
+    "acc": ("acc", "network"),
+    "btn": ("big", "ten"),
+    "cbssn": ("cbs", "sports", "network"),
+    "nbcsn": ("nbc", "sports"),
+    "paramount": ("par", "paramount", "network"),
+    "hallmark": ("hall", "hallmark"),
+    "lifetime": ("life", "lifetime"),
+    "lmn": ("lifetime", "movie"),
+    "bravo": ("bravo",),
+    "msnbc": ("msnbc",),
+    "cnbc": ("cnbc",),
+    "foxbusiness": ("fbn", "fox", "business"),
+    "fbn": ("fox", "business"),
+    "foxnews": ("fnc", "fox", "news"),
+    "fnc": ("fox", "news"),
+}
+
+NETWORK_HINTS = {
+    "abc",
+    "cbs",
+    "nbc",
+    "fox",
+    "cw",
+    "pbs",
+    "ion",
+    "my",
+    "univision",
+    "telemundo",
+    "espn",
+    "hbo",
+    "showtime",
+    "starz",
+    "cinemax",
+    "amc",
+    "tnt",
+    "tbs",
+    "usa",
+    "cnn",
+    "msnbc",
+    "cnbc",
+    "discovery",
+    "history",
+    "hgtv",
+    "food",
+    "bravo",
+    "fx",
+    "fxx",
+    "syfy",
+    "lifetime",
+    "hallmark",
+    "disney",
+    "nickelodeon",
+    "nick",
+    "cartoon",
+    "mtv",
+    "vh1",
+    "bet",
+    "cmt",
+    "tlc",
+    "trutv",
+    "tcm",
+    "nfl",
+    "nba",
+    "mlb",
+    "nhl",
+    "golf",
+    "tennis",
+}
+
+
+class AiMatchError(RuntimeError):
+    """Raised when an AI provider call fails or is misconfigured."""
+
+
+def _tokenize_words(text: str) -> List[str]:
+    s = COUNTRY_PREFIX_RE.sub("", (text or "").strip())
+    s = NOISE_WORDS_RE.sub(" ", s.lower())
+    raw_words = re.findall(r"[a-z0-9&]+", s)
+    expanded: List[str] = []
+    for w in raw_words:
+        expanded.append(w)
+        if w in ALIAS_EXPANSIONS:
+            expanded.extend(ALIAS_EXPANSIONS[w])
+    return expanded
+
+
+def _extract_json_object(raw_text: str) -> Dict[str, Any]:
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        raise AiMatchError("AI provider returned an empty response.")
+    # Strip markdown code fences if present
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if m:
+        try:
+            parsed = json.loads(m.group(0))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    raise AiMatchError(f"AI provider did not return valid JSON (got: {cleaned[:180]})")
+
+
+def _call_llm_json(
+    cfg: Dict[str, Any],
+    system_prompt: str,
+    user_prompt: str,
+    timeout: int = 60,
+) -> Dict[str, Any]:
+    """Call Gemini, OpenAI, or an OpenAI-compatible endpoint (Ollama/LM Studio/OpenRouter)."""
+    provider = cfg.get("provider", "gemini")
+    api_key = (cfg.get("api_key") or "").strip()
+    model = (cfg.get("model") or "").strip()
+    base_url = (cfg.get("base_url") or "").strip().rstrip("/")
+
+    if provider == "gemini":
+        if not api_key:
+            raise AiMatchError(
+                "Gemini API key is not configured. Add your API key in AI Matching Settings."
+            )
+        model = model or "gemini-2.5-flash"
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent"
+        )
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+            },
+        }
+        resp = requests.post(
+            url,
+            params={"key": api_key},
+            json=payload,
+            timeout=timeout,
+        )
+        if resp.status_code >= 400:
+            detail = resp.text[:240].replace("\n", " ")
+            raise AiMatchError(f"Gemini API error (HTTP {resp.status_code}): {detail}")
+        body = resp.json()
+        try:
+            parts = body["candidates"][0]["content"]["parts"]
+            text = "".join(str(p.get("text") or "") for p in parts)
+        except (KeyError, IndexError, TypeError) as exc:
+            raise AiMatchError(f"Unexpected Gemini response format: {str(body)[:200]}") from exc
+        return _extract_json_object(text)
+
+    # OpenAI or OpenAI-compatible (Ollama, LM Studio, OpenRouter, vLLM)
+    if provider == "openai":
+        if not api_key:
+            raise AiMatchError(
+                "OpenAI API key is not configured. Add your API key in AI Matching Settings."
+            )
+        endpoint = "https://api.openai.com/v1/chat/completions"
+        model = model or "gpt-4o-mini"
+    else:
+        if not base_url:
+            raise AiMatchError(
+                "Base URL is required for OpenAI-compatible / Ollama providers (e.g. http://192.168.1.10:11434/v1)."
+            )
+        if base_url.endswith("/chat/completions"):
+            endpoint = base_url
+        elif base_url.endswith("/v1"):
+            endpoint = f"{base_url}/chat/completions"
+        else:
+            endpoint = f"{base_url}/v1/chat/completions"
+        model = model or "llama3.2"
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    payload: Dict[str, Any] = {
+        "model": model,
+        "temperature": 0.1,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "response_format": {"type": "json_object"},
+    }
+    resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+    # Some local OpenAI-compatible servers reject response_format; retry once without it
+    if resp.status_code == 400 and provider == "openai_compatible":
+        payload.pop("response_format", None)
+        resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+
+    if resp.status_code >= 400:
+        detail = resp.text[:240].replace("\n", " ")
+        raise AiMatchError(f"AI API error (HTTP {resp.status_code}): {detail}")
+
+    body = resp.json()
+    try:
+        text = str(body["choices"][0]["message"]["content"] or "")
+    except (KeyError, IndexError, TypeError) as exc:
+        raise AiMatchError(f"Unexpected AI response format: {str(body)[:200]}") from exc
+    return _extract_json_object(text)
+
+
+def test_ai_connection(override_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Verify configured AI provider credentials & model reachability."""
+    db = get_db()
+    cfg = db.get_ai_match_config(include_secret=True)
+    if override_config:
+        merged = dict(cfg)
+        for k in ("provider", "base_url", "model"):
+            if override_config.get(k) is not None:
+                merged[k] = str(override_config[k]).strip()
+        if override_config.get("api_key"):
+            merged["api_key"] = str(override_config["api_key"]).strip()
+        cfg = merged
+
+    result = _call_llm_json(
+        cfg,
+        system_prompt='You are a connectivity test. Reply ONLY with valid JSON: {"ok": true}',
+        user_prompt='Return {"ok": true}',
+        timeout=25,
+    )
+    return {
+        "ok": bool(result.get("ok", True)),
+        "provider": cfg["provider"],
+        "model": cfg["model"],
+        "message": f"Connected to {cfg['provider']} ({cfg['model']})",
+    }
+
+
+def _build_epg_entries(profile_ids: List[str]) -> List[Dict[str, Any]]:
+    entries: List[Dict[str, Any]] = []
+    for pid in profile_ids:
+        for ch in browse_xmltv_channels(pid):
+            cid = ch["channel_id"]
+            key = f"{pid}::{cid}"
+            display = format_epg_channel_name(ch, style="clean")
+            chno = (ch.get("channel_number") or "").strip()
+            call_sign = (ch.get("call_sign") or "").strip()
+            all_names = [
+                d.strip()
+                for d in (ch.get("display_names") or [])
+                if d and d.strip() and not d.strip().replace(".", "", 1).isdigit()
+            ]
+            label = f"{chno + ' ' if chno else ''}{display}"
+            if all_names:
+                extra = [n for n in all_names if n.lower() not in label.lower()][:2]
+                if extra:
+                    label = f"{label} [{' / '.join(extra)}]"
+
+            cs_tokens = set(_callsign_variants(call_sign))
+            for dn in all_names:
+                cs_tokens.update(_callsign_variants(dn))
+            words = set(_tokenize_words(f"{call_sign} {' '.join(all_names)}"))
+            entries.append(
+                {
+                    "epg_key": key,
+                    "profile_id": pid,
+                    "channel_id": cid,
+                    "channel_number": chno,
+                    "norm_chno": _norm_chno(chno),
+                    "call_sign": call_sign,
+                    "display": display,
+                    "label": label,
+                    "cs_tokens": cs_tokens,
+                    "words": words,
+                    "search_str": f"{call_sign} {' '.join(all_names)}".lower(),
+                }
+            )
+    return entries
+
+
+def _shortlist_candidates(
+    m3u_ch: Dict[str, Any],
+    epg_entries: List[Dict[str, Any]],
+    limit: int = 12,
+) -> List[Dict[str, Any]]:
+    """Rank EPG entries by fuzzy/callsign/network relevance to keep LLM prompts compact & accurate."""
+    raw_name = (m3u_ch.get("custom_name") or m3u_ch.get("name") or "").strip()
+    tvg_id = (m3u_ch.get("tvg_id") or "").strip()
+    chno = _norm_chno(m3u_ch.get("custom_chno") or m3u_ch.get("tvg_chno") or "")
+
+    # Extract parenthesized callsigns like "USA - ABC 10 WICHITA KS (KAKE)" -> "kake"
+    parens = re.findall(r"\(([^)]+)\)", raw_name)
+    ch_cs_tokens = set(_callsign_variants(raw_name))
+    for p in parens:
+        ch_cs_tokens.update(_callsign_variants(p))
+    if tvg_id:
+        ch_cs_tokens.update(_callsign_variants(tvg_id.split(".")[0]))
+    ch_words = set(_tokenize_words(f"{raw_name} {tvg_id}"))
+    ch_networks = ch_words & NETWORK_HINTS
+    clean_name_low = COUNTRY_PREFIX_RE.sub("", raw_name).strip().lower()
+
+    scored: List[Tuple[float, Dict[str, Any]]] = []
+    for e in epg_entries:
+        score = 0.0
+        # 1. Callsign token overlap (huge signal)
+        common_cs = ch_cs_tokens & e["cs_tokens"]
+        if common_cs:
+            max_len = max(len(t) for t in common_cs)
+            if max_len >= 3:
+                score += 1.2
+            elif max_len >= 2:
+                score += 0.6
+
+        # 2. Known network/affiliate match (ABC, CBS, ESPN, HBO, etc.)
+        if ch_networks and (ch_networks & e["words"]):
+            score += 0.65
+
+        # 3. General word overlap
+        if ch_words and e["words"]:
+            overlap = len(ch_words & e["words"])
+            if overlap:
+                score += min(0.7, overlap * 0.25)
+
+        # 4. Channel number match
+        if chno and e["norm_chno"] and chno == e["norm_chno"]:
+            score += 0.4
+
+        # 5. Substring / SequenceMatcher similarity
+        if clean_name_low and e["search_str"]:
+            ratio = difflib.SequenceMatcher(None, clean_name_low, e["search_str"]).ratio()
+            score += ratio * 0.45
+
+        if score > 0.12:
+            scored.append((score, e))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in scored[:limit]]
+
+
+SYSTEM_PROMPT = """You are an expert TV / IPTV EPG channel matcher.
+Your job is to match each IPTV playlist channel to the SINGLE BEST corresponding XMLTV EPG channel from its provided candidates (or omit it if there is no confident match).
+
+Rules:
+1. Only choose an `epg_key` that appears verbatim in the provided EPG candidates for that channel (or shared EPG catalog). NEVER invent an `epg_key`.
+2. Pay close attention to:
+   - Callsigns (e.g., KAKE, WRDW, WCBS, KGTV, ESPNHD, HBOE, TBSW)
+   - Network affiliates & cities (e.g., "ABC 10 Wichita" -> "KAKE (ABC)", "CBS 12 Augusta" -> "WRDW (CBS)")
+   - Common channel aliases (e.g., FS1 = Fox Sports 1, TCM = Turner Classic Movies, HMM = Hallmark Mystery, ID = Investigation Discovery, FBN = Fox Business)
+   - East vs West feeds (prefer matching East/West if indicated; if unspecified, prefer East/primary feed)
+   - Do NOT match a completely different city's local affiliate just because both are ABC/CBS/NBC/FOX unless the city/callsign/channel number matches!
+3. Assign a realistic `confidence` score from 0.0 to 1.0:
+   - 0.90-1.00: Exact channel/callsign/city-affiliate match
+   - 0.75-0.89: Strong alias/brand match
+   - <0.75: Uncertain — omit or assign low confidence.
+4. Reply ONLY with valid JSON matching this schema:
+{
+  "matches": [
+    {
+      "channel_id": 123,
+      "epg_key": "profile_id::epg_channel_id",
+      "confidence": 0.95,
+      "reason": "Brief 4-10 word explanation"
+    }
+  ]
+}"""
+
+
+def ai_match_m3u_channels(
+    source_id: Optional[str] = None,
+    profile_ids: Optional[List[str]] = None,
+    groups: Optional[List[str]] = None,
+    overwrite_existing: bool = False,
+    dry_run: bool = True,
+    min_confidence: Optional[float] = None,
+    max_channels: int = 100,
+) -> Dict[str, Any]:
+    """Use configured AI provider to match unmatched enabled channels in enabled groups to EPG."""
+    db = get_db()
+    cfg = db.get_ai_match_config(include_secret=True)
+    threshold = (
+        max(0.5, min(0.99, float(min_confidence)))
+        if min_confidence is not None
+        else float(cfg["min_confidence"])
+    )
+    batch_size = int(cfg.get("batch_size") or 20)
+    max_channels = max(1, min(int(max_channels or 100), 300))
+
+    all_profiles = [p["id"] for p in db.list_profiles()]
+    target_profiles = [pid for pid in (profile_ids or all_profiles) if pid in all_profiles]
+    epg_entries = _build_epg_entries(target_profiles)
+    if not epg_entries:
+        raise AiMatchError(
+            "Selected EPG profile(s) have no channels yet. Run an EPG grab first."
+        )
+    epg_by_key = {e["epg_key"]: e for e in epg_entries}
+
+    # Build per-source disabled groups map (strictly respect enabled groups!)
+    disabled_groups_by_source: Dict[str, set[str]] = {}
+    for src in db.list_m3u_sources():
+        d_list = (src.get("source_config") or {}).get("disabled_groups") or []
+        disabled_groups_by_source[src["id"]] = {
+            str(g).strip() for g in d_list if str(g).strip()
+        }
+    group_filter_set = {g.strip() for g in (groups or []) if g and g.strip()}
+
+    raw_channels = db.list_m3u_channels(
+        source_id=source_id,
+        only_enabled_sources=True,
+        only_enabled_channels=True,
+    )
+
+    eligible: List[Dict[str, Any]] = []
+    already_mapped = 0
+    for ch in raw_channels:
+        eff_group = (
+            (ch.get("custom_group") or "").strip()
+            or (ch.get("group_title") or "").strip()
+            or "Uncategorized"
+        )
+        if eff_group in disabled_groups_by_source.get(ch["source_id"], set()):
+            continue
+        if group_filter_set and eff_group not in group_filter_set:
+            continue
+        if not overwrite_existing and ch.get("epg_profile_id") and ch.get("epg_channel_id"):
+            already_mapped += 1
+            continue
+        eligible.append(ch)
+
+    total_eligible = len(eligible)
+    truncated = total_eligible > max_channels
+    to_process = eligible[:max_channels]
+
+    if not to_process:
+        return {
+            "provider": cfg["provider"],
+            "model": cfg["model"],
+            "dry_run": dry_run,
+            "total_eligible": 0,
+            "processed": 0,
+            "already_mapped": already_mapped,
+            "truncated": False,
+            "suggestions_count": 0,
+            "applied_count": 0,
+            "suggestions": [],
+        }
+
+    use_shared_catalog = len(epg_entries) <= 80
+    shared_catalog_compact = (
+        [{"epg_key": e["epg_key"], "label": e["label"]} for e in epg_entries]
+        if use_shared_catalog
+        else []
+    )
+
+    ch_by_id = {ch["id"]: ch for ch in to_process}
+    suggestions: List[Dict[str, Any]] = []
+    seen_channel_ids: set[int] = set()
+
+    for start in range(0, len(to_process), batch_size):
+        batch = to_process[start : start + batch_size]
+        batch_payload: List[Dict[str, Any]] = []
+        allowed_keys_for_ch: Dict[int, set[str]] = {}
+
+        for ch in batch:
+            eff_group = (
+                (ch.get("custom_group") or "").strip()
+                or (ch.get("group_title") or "").strip()
+                or "Uncategorized"
+            )
+            item: Dict[str, Any] = {
+                "channel_id": ch["id"],
+                "name": (ch.get("custom_name") or ch.get("name") or "").strip(),
+                "group": eff_group,
+                "chno": (ch.get("custom_chno") or ch.get("tvg_chno") or "").strip(),
+                "tvg_id": (ch.get("tvg_id") or "").strip(),
+            }
+            if not use_shared_catalog:
+                cands = _shortlist_candidates(ch, epg_entries, limit=12)
+                if not cands:
+                    continue
+                item["candidates"] = [
+                    {"epg_key": c["epg_key"], "label": c["label"]} for c in cands
+                ]
+                allowed_keys_for_ch[ch["id"]] = {c["epg_key"] for c in cands}
+            else:
+                allowed_keys_for_ch[ch["id"]] = set(epg_by_key.keys())
+            batch_payload.append(item)
+
+        if not batch_payload:
+            continue
+
+        prompt_obj: Dict[str, Any] = {"channels": batch_payload}
+        if use_shared_catalog:
+            prompt_obj["epg_catalog"] = shared_catalog_compact
+
+        llm_resp = _call_llm_json(
+            cfg,
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=json.dumps(prompt_obj, ensure_ascii=False),
+        )
+
+        raw_matches = llm_resp.get("matches")
+        if not isinstance(raw_matches, list):
+            continue
+
+        for m in raw_matches:
+            if not isinstance(m, dict):
+                continue
+            try:
+                cid = int(m.get("channel_id"))
+                conf = float(m.get("confidence", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if cid in seen_channel_ids or cid not in ch_by_id:
+                continue
+            epg_key = str(m.get("epg_key") or "").strip()
+            if not epg_key or epg_key not in epg_by_key:
+                continue
+            if cid in allowed_keys_for_ch and epg_key not in allowed_keys_for_ch[cid]:
+                continue
+            if conf < threshold:
+                continue
+
+            epg_meta = epg_by_key[epg_key]
+            ch_row = ch_by_id[cid]
+            eff_group = (
+                (ch_row.get("custom_group") or "").strip()
+                or (ch_row.get("group_title") or "").strip()
+                or "Uncategorized"
+            )
+            seen_channel_ids.add(cid)
+
+            applied = False
+            if not dry_run:
+                db.update_m3u_channel(
+                    cid,
+                    {
+                        "epg_profile_id": epg_meta["profile_id"],
+                        "epg_channel_id": epg_meta["channel_id"],
+                    },
+                )
+                applied = True
+
+            suggestions.append(
+                {
+                    "channel_id": cid,
+                    "channel_name": (ch_row.get("custom_name") or ch_row.get("name") or "").strip(),
+                    "channel_group": eff_group,
+                    "source_name": ch_row.get("source_name") or ch_row.get("source_id") or "",
+                    "epg_profile_id": epg_meta["profile_id"],
+                    "epg_channel_id": epg_meta["channel_id"],
+                    "epg_display": epg_meta["label"],
+                    "epg_channel_number": epg_meta["channel_number"],
+                    "confidence": round(conf, 2),
+                    "reason": str(m.get("reason") or "").strip()[:160],
+                    "applied": applied,
+                }
+            )
+
+    suggestions.sort(key=lambda s: (-s["confidence"], s["channel_name"].lower()))
+    applied_count = sum(1 for s in suggestions if s["applied"])
+
+    return {
+        "provider": cfg["provider"],
+        "model": cfg["model"],
+        "dry_run": dry_run,
+        "total_eligible": total_eligible,
+        "processed": len(to_process),
+        "already_mapped": already_mapped,
+        "truncated": truncated,
+        "suggestions_count": len(suggestions),
+        "applied_count": applied_count,
+        "suggestions": suggestions,
+    }
+
+
+def apply_ai_matches(matches: List[Dict[str, Any]]) -> int:
+    """Apply a user-reviewed list of {channel_id, epg_profile_id, epg_channel_id} mappings."""
+    db = get_db()
+    valid_profiles = {p["id"] for p in db.list_profiles()}
+    applied = 0
+    for item in matches:
+        try:
+            cid = int(item.get("channel_id"))
+        except (TypeError, ValueError):
+            continue
+        pid = str(item.get("epg_profile_id") or "").strip()
+        ecid = str(item.get("epg_channel_id") or "").strip()
+        if not pid or not ecid or pid not in valid_profiles:
+            continue
+        if db.update_m3u_channel(cid, {"epg_profile_id": pid, "epg_channel_id": ecid}):
+            applied += 1
+    return applied

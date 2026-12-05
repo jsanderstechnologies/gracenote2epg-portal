@@ -965,6 +965,123 @@ class Database:
         self.set_kv("m3u_output_config", json.dumps(cfg))
         return cfg
 
+    def get_ai_match_config(self, include_secret: bool = False) -> Dict[str, Any]:
+        raw = self.get_kv("ai_match_config")
+        env_provider = os.environ.get("AI_PROVIDER", "").strip().lower()
+        env_gemini = os.environ.get("GEMINI_API_KEY", "").strip()
+        env_openai = os.environ.get("OPENAI_API_KEY", "").strip()
+        env_base_url = os.environ.get("AI_BASE_URL", "").strip()
+        env_model = os.environ.get("AI_MODEL", "").strip()
+
+        default_provider = env_provider if env_provider in ("gemini", "openai", "openai_compatible") else (
+            "openai" if (env_openai and not env_gemini) else "gemini"
+        )
+        default_key = env_gemini if default_provider == "gemini" else env_openai
+        default_model = env_model or (
+            "gemini-2.5-flash"
+            if default_provider == "gemini"
+            else ("gpt-4o-mini" if default_provider == "openai" else "llama3.2")
+        )
+
+        cfg: Dict[str, Any] = {
+            "provider": default_provider,
+            "api_key": default_key,
+            "base_url": env_base_url,
+            "model": default_model,
+            "min_confidence": 0.75,
+            "batch_size": 20,
+        }
+        if raw:
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    prov = str(data.get("provider") or default_provider).strip().lower()
+                    if prov not in ("gemini", "openai", "openai_compatible"):
+                        prov = "gemini"
+                    cfg["provider"] = prov
+                    cfg["api_key"] = str(data.get("api_key") or "")
+                    cfg["base_url"] = str(data.get("base_url") or "").strip()
+                    cfg["model"] = str(data.get("model") or default_model).strip() or default_model
+                    try:
+                        mc = float(data.get("min_confidence", 0.75))
+                        cfg["min_confidence"] = max(0.5, min(0.99, round(mc, 2)))
+                    except (TypeError, ValueError):
+                        cfg["min_confidence"] = 0.75
+                    try:
+                        bs = int(data.get("batch_size", 20))
+                        cfg["batch_size"] = max(5, min(50, bs))
+                    except (TypeError, ValueError):
+                        cfg["batch_size"] = 20
+            except json.JSONDecodeError:
+                pass
+
+        key_val = cfg["api_key"]
+        preview = ""
+        if len(key_val) >= 8:
+            preview = f"{key_val[:4]}…{key_val[-4:]}"
+        elif key_val:
+            preview = "••••"
+
+        out = {
+            "provider": cfg["provider"],
+            "base_url": cfg["base_url"],
+            "model": cfg["model"],
+            "min_confidence": cfg["min_confidence"],
+            "batch_size": cfg["batch_size"],
+            "has_api_key": bool(key_val),
+            "api_key_preview": preview,
+        }
+        if include_secret:
+            out["api_key"] = key_val
+        return out
+
+    def save_ai_match_config(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        cur = self.get_ai_match_config(include_secret=True)
+        prov = str(updates.get("provider", cur["provider"]) or "gemini").strip().lower()
+        if prov not in ("gemini", "openai", "openai_compatible"):
+            raise ValueError("provider must be 'gemini', 'openai', or 'openai_compatible'")
+
+        base_url = str(updates.get("base_url", cur["base_url"]) or "").strip().rstrip("/")
+        if prov == "openai_compatible" and base_url and not base_url.startswith(("http://", "https://")):
+            raise ValueError("base_url must start with http:// or https://")
+
+        default_model = (
+            "gemini-2.5-flash"
+            if prov == "gemini"
+            else ("gpt-4o-mini" if prov == "openai" else "llama3.2")
+        )
+        model = str(updates.get("model", cur["model"]) or "").strip() or default_model
+
+        if updates.get("clear_api_key"):
+            api_key = ""
+        elif updates.get("api_key") is not None and str(updates.get("api_key")).strip() != "":
+            api_key = str(updates["api_key"]).strip()
+        else:
+            api_key = cur["api_key"]
+
+        try:
+            mc = float(updates.get("min_confidence", cur["min_confidence"]))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("min_confidence must be a number between 0.5 and 0.99") from exc
+        mc = max(0.5, min(0.99, round(mc, 2)))
+
+        try:
+            bs = int(updates.get("batch_size", cur["batch_size"]))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("batch_size must be an integer between 5 and 50") from exc
+        bs = max(5, min(50, bs))
+
+        stored = {
+            "provider": prov,
+            "api_key": api_key,
+            "base_url": base_url,
+            "model": model,
+            "min_confidence": mc,
+            "batch_size": bs,
+        }
+        self.set_kv("ai_match_config", json.dumps(stored))
+        return self.get_ai_match_config(include_secret=False)
+
 
 _db: Optional[Database] = None
 

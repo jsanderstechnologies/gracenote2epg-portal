@@ -1,4 +1,6 @@
 import type {
+  AiMatchConfig,
+  AiMatchRunResponse,
   AuthStatus,
   BackupItem,
   BackupPreviewResponse,
@@ -473,6 +475,50 @@ export const api = {
       summary: M3uCombinedSummary;
     }>('/api/m3u/auto-match', { method: 'POST', body: JSON.stringify(payload) }),
   getEpgCatalog: () => request<{ profiles: EpgCatalogProfile[] }>('/api/m3u/epg-catalog'),
+  getAiMatchConfig: () => request<AiMatchConfig>('/api/m3u/ai-config'),
+  saveAiMatchConfig: (payload: {
+    provider: 'gemini' | 'openai' | 'openai_compatible';
+    api_key?: string;
+    clear_api_key?: boolean;
+    base_url?: string;
+    model?: string;
+    min_confidence?: number;
+    batch_size?: number;
+  }) =>
+    request<AiMatchConfig>('/api/m3u/ai-config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  testAiMatchConfig: (payload?: {
+    provider: 'gemini' | 'openai' | 'openai_compatible';
+    api_key?: string;
+    base_url?: string;
+    model?: string;
+  }) =>
+    request<{ ok: boolean; provider: string; model: string; message: string }>(
+      '/api/m3u/ai-config/test',
+      { method: 'POST', body: JSON.stringify(payload || {}) }
+    ),
+  runAiMatch: (payload: {
+    source_id?: string | null;
+    profile_ids?: string[];
+    groups?: string[];
+    overwrite_existing?: boolean;
+    dry_run?: boolean;
+    min_confidence?: number;
+    max_channels?: number;
+  }) =>
+    request<AiMatchRunResponse>('/api/m3u/ai-match', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  applyAiMatches: (
+    matches: Array<{ channel_id: number; epg_profile_id: string; epg_channel_id: string }>
+  ) =>
+    request<{ applied: number; summary: M3uCombinedSummary }>('/api/m3u/ai-match/apply', {
+      method: 'POST',
+      body: JSON.stringify({ matches }),
+    }),
   getM3uOutputConfig: () => request<M3uOutputConfig>('/api/m3u/output-config'),
   saveM3uOutputConfig: (payload: M3uOutputConfig) =>
     request<{ output_config: M3uOutputConfig; summary: M3uCombinedSummary }>(

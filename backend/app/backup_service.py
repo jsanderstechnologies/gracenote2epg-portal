@@ -103,6 +103,7 @@ def export_portal_backup(profile_id: Optional[str] = None) -> Dict[str, Any]:
         "m3u_sources": exported_m3u,
         "xtream": db.get_xtream_config() if not profile_id else None,
         "m3u_output": db.get_m3u_output_config() if not profile_id else None,
+        "ai_match": db.get_ai_match_config(include_secret=True) if not profile_id else None,
     }
 
 
@@ -208,6 +209,7 @@ def parse_and_validate_backup(raw_bytes: bytes) -> Dict[str, Any]:
         "m3u_sources": raw_m3u,
         "xtream": payload.get("xtream") if isinstance(payload.get("xtream"), dict) else None,
         "m3u_output": payload.get("m3u_output") if isinstance(payload.get("m3u_output"), dict) else None,
+        "ai_match": payload.get("ai_match") if isinstance(payload.get("ai_match"), dict) else None,
     }
 
 
@@ -361,6 +363,13 @@ def restore_portal_backup(raw_bytes: bytes, mode: str = "merge") -> Dict[str, An
     if isinstance(m3u_out_data, dict):
         try:
             db.save_m3u_output_config(m3u_out_data)
+        except ValueError:
+            pass
+
+    ai_data = parsed.get("ai_match")
+    if isinstance(ai_data, dict):
+        try:
+            db.save_ai_match_config(ai_data)
         except ValueError:
             pass
 
