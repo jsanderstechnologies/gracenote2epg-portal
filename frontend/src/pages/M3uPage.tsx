@@ -128,7 +128,15 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
   const [savingOutputCfg, setSavingOutputCfg] = useState(false);
   const [channels, setChannels] = useState<M3uChannel[]>([]);
   const [groups, setGroups] = useState<string[]>([]);
+  const [outputGroups, setOutputGroups] = useState<string[]>([]);
   const [catalog, setCatalog] = useState<EpgCatalogProfile[]>([]);
+
+  // Multi-select channels for Output / XC Group assignment
+  const [selectedChannelIds, setSelectedChannelIds] = useState<Set<number>>(new Set());
+  const lastSelectedIdxRef = useRef<number | null>(null);
+  const [bulkGroupTarget, setBulkGroupTarget] = useState<string>('__new__');
+  const [newOutputGroupName, setNewOutputGroupName] = useState('');
+  const [applyingBulkGroup, setApplyingBulkGroup] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
 
@@ -242,6 +250,17 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
       }
       setChannels(chRes.channels);
       setGroups(chRes.groups);
+      const nextOutGroups = chRes.output_groups || chRes.groups;
+      setOutputGroups(nextOutGroups);
+      setSelectedChannelIds((prev) => {
+        if (prev.size === 0) return prev;
+        const liveIds = new Set(chRes.channels.map((c) => c.id));
+        const kept = new Set<number>();
+        prev.forEach((id) => {
+          if (liveIds.has(id)) kept.add(id);
+        });
+        return kept;
+      });
       if (groupFilter && !chRes.groups.includes(groupFilter)) {
         setGroupFilter('');
       }
@@ -841,6 +860,98 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
 
   const totalPages = Math.max(1, Math.ceil(sortedChannels.length / PAGE_SIZE));
   const pagedChannels = sortedChannels.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+
+  const allPageSelected =
+    pagedChannels.length > 0 && pagedChannels.every((c) => selectedChannelIds.has(c.id));
+
+  const toggleSelectChannel = (chId: number, rowIdx: number, shiftKey: boolean) => {
+    setSelectedChannelIds((prev) => {
+      const next = new Set(prev);
+      if (shiftKey && lastSelectedIdxRef.current !== null) {
+        const start = Math.min(lastSelectedIdxRef.current, rowIdx);
+        const end = Math.max(lastSelectedIdxRef.current, rowIdx);
+        const shouldSelect = !prev.has(chId);
+        for (let i = start; i <= end; i++) {
+          const item = pagedChannels[i];
+          if (!item) continue;
+          if (shouldSelect) next.add(item.id);
+          else next.delete(item.id);
+        }
+      } else {
+        if (next.has(chId)) next.delete(chId);
+        else next.add(chId);
+      }
+      return next;
+    });
+    lastSelectedIdxRef.current = rowIdx;
+  };
+
+  const toggleSelectPage = () => {
+    setSelectedChannelIds((prev) => {
+      const next = new Set(prev);
+      if (allPageSelected) {
+        pagedChannels.forEach((c) => next.delete(c.id));
+      } else {
+        pagedChannels.forEach((c) => next.add(c.id));
+      }
+      return next;
+    });
+  };
+
+  const selectAllFiltered = () => {
+    setSelectedChannelIds(new Set(sortedChannels.map((c) => c.id)));
+  };
+
+  const clearSelection = () => {
+    setSelectedChannelIds(new Set());
+    lastSelectedIdxRef.current = null;
+  };
+
+  const handleApplyBulkOutputGroup = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const ids = Array.from(selectedChannelIds);
+    if (ids.length === 0) return;
+
+    let groupValue = '';
+    if (bulkGroupTarget === '__reset__') {
+      groupValue = '';
+    } else if (bulkGroupTarget === '__new__') {
+      groupValue = newOutputGroupName.trim();
+      if (!groupValue) {
+        notify('error', 'Enter a name for the new Output / XC group');
+        return;
+      }
+    } else {
+      groupValue = bulkGroupTarget.trim();
+    }
+
+    setApplyingBulkGroup(true);
+    try {
+      const res = await api.bulkUpdateM3uChannels({
+        channel_ids: ids,
+        custom_group: groupValue,
+      });
+      if (groupValue) {
+        notify(
+          'success',
+          `Assigned ${res.updated} channel(s) to Output/XC group "${groupValue}"`
+        );
+        setBulkGroupTarget(groupValue);
+        setNewOutputGroupName('');
+      } else {
+        notify(
+          'success',
+          `Reset ${res.updated} channel(s) back to their original playlist group`
+        );
+      }
+      clearSelection();
+      await loadAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to assign output group');
+    } finally {
+      setApplyingBulkGroup(false);
+    }
+  };
 
   const origin = window.location.origin;
   const keySuffix = xmltvKeyRequired ? '?key=YOUR_XMLTV_API_KEY' : '';
@@ -1626,6 +1737,85 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                 </button>
               </div>
             </div>
+            {/* Selected Channels -> Output / XC Group Assignment Bar */}
+            {selectedChannelIds.size > 0 && (
+              <form
+                onSubmit={handleApplyBulkOutputGroup}
+                className="rounded-xl border border-amber-500/35 bg-amber-950/25 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-amber-200">
+                    <FolderKanban className="w-3.5 h-3.5 text-amber-400" />
+                    {selectedChannelIds.size} selected
+                  </span>
+                  {selectedChannelIds.size < sortedChannels.length && (
+                    <button
+                      type="button"
+                      onClick={selectAllFiltered}
+                      className="text-[11px] text-sky-300 hover:text-sky-200 underline cursor-pointer"
+                    >
+                      Select all {sortedChannels.length} matching
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={clearSelection}
+                    className="text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] text-amber-200/80 font-medium">
+                    Output / XC Group Only:
+                  </span>
+                  <select
+                    value={bulkGroupTarget}
+                    onChange={(e) => setBulkGroupTarget(e.target.value)}
+                    aria-label="Output / XC group target"
+                    className="rounded-lg border border-amber-500/40 bg-slate-950 px-2.5 py-1 text-xs text-white focus:border-amber-400 focus:outline-none"
+                  >
+                    <option value="__new__">＋ Create new group…</option>
+                    {outputGroups.length > 0 && (
+                      <optgroup label="Existing Output / XC Groups">
+                        {outputGroups.map((g) => (
+                          <option key={g} value={g}>
+                            {g}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    <option value="__reset__">↺ Reset to source playlist group</option>
+                  </select>
+
+                  {bulkGroupTarget === '__new__' && (
+                    <input
+                      value={newOutputGroupName}
+                      onChange={(e) => setNewOutputGroupName(e.target.value)}
+                      placeholder="New Output/XC group name…"
+                      className="w-48 rounded-lg border border-amber-500/40 bg-slate-950 px-2.5 py-1 text-xs text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                    />
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={
+                      applyingBulkGroup ||
+                      (bulkGroupTarget === '__new__' && !newOutputGroupName.trim())
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 px-3 py-1 text-xs font-semibold text-slate-950 cursor-pointer"
+                  >
+                    {applyingBulkGroup ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" />
+                    )}
+                    Apply to Output &amp; XC
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
 
           {/* Channels Table */}
@@ -1633,7 +1823,17 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-950/60 uppercase text-slate-400">
                 <tr>
-                  <th className="px-4 py-3 w-10">On</th>
+                  <th className="pl-4 pr-2 py-3 w-9">
+                    <input
+                      type="checkbox"
+                      checked={allPageSelected}
+                      onChange={toggleSelectPage}
+                      title="Select / deselect all channels on this page (Shift+Click rows for range)"
+                      aria-label="Select all channels on page"
+                      className="rounded border-slate-600 bg-slate-900 text-amber-400 cursor-pointer"
+                    />
+                  </th>
+                  <th className="px-2 py-3 w-10">On</th>
                   <th className="px-3 py-3 w-24">
                     <button
                       type="button"
@@ -1650,18 +1850,19 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                     </button>
                   </th>
                   <th className="px-3 py-3">Output Channel</th>
-                  <th className="px-3 py-3">Group / Source</th>
+                  <th className="px-3 py-3">Output Group / Source</th>
                   <th className="px-3 py-3">Mapped EPG Profile & Channel</th>
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/80">
-                {pagedChannels.map((ch) => {
+                {pagedChannels.map((ch, rowIdx) => {
                   const mappedMeta =
                     ch.epg_profile_id && ch.epg_channel_id
                       ? epgLookup.get(`${ch.epg_profile_id}::${ch.epg_channel_id}`)
                       : undefined;
                   const isMapped = Boolean(ch.epg_profile_id && ch.epg_channel_id);
+                  const isSelected = selectedChannelIds.has(ch.id);
                   const excludedByRule = outputConfig.only_mapped_channels && !mappedMeta;
 
                   const displayChno =
@@ -1686,9 +1887,22 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                   return (
                     <tr
                       key={ch.id}
-                      className={`hover:bg-slate-800/30 ${!ch.enabled || excludedByRule ? 'opacity-55' : ''}`}
+                      className={`hover:bg-slate-800/30 ${
+                        isSelected ? 'bg-amber-500/10' : ''
+                      } ${!ch.enabled || excludedByRule ? 'opacity-55' : ''}`}
                     >
-                      <td className="px-4 py-2.5">
+                      <td className="pl-4 pr-2 py-2.5">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => {}}
+                          onClick={(e) => toggleSelectChannel(ch.id, rowIdx, e.shiftKey)}
+                          title="Select channel for bulk Output/XC group assignment (Shift+Click for range)"
+                          aria-label={`Select ${displayName}`}
+                          className="rounded border-slate-600 bg-slate-900 text-amber-400 cursor-pointer"
+                        />
+                      </td>
+                      <td className="px-2 py-2.5">
                         {enablingChannelId === ch.id ? (
                           <Loader2
                             className="w-4 h-4 animate-spin text-sky-400"
@@ -1746,8 +1960,24 @@ export const M3uPage: React.FC<M3uPageProps> = ({ xmltvKeyRequired, notify }) =>
                         </div>
                       </td>
                       <td className="px-3 py-2.5">
-                        <div className="text-slate-300 truncate max-w-[160px]">{displayGroup}</div>
-                        <div className="text-[10px] text-slate-500">{ch.source_name}</div>
+                        {ch.custom_group ? (
+                          <div className="space-y-0.5">
+                            <span
+                              className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-200 font-medium truncate max-w-[160px]"
+                              title={`Output & XC Group: ${ch.custom_group}`}
+                            >
+                              {ch.custom_group}
+                            </span>
+                            <div className="text-[10px] text-slate-500 truncate max-w-[160px]">
+                              src: {ch.group_title || 'Uncategorized'} · {ch.source_name}
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="text-slate-300 truncate max-w-[160px]">{displayGroup}</div>
+                            <div className="text-[10px] text-slate-500">{ch.source_name}</div>
+                          </>
+                        )}
                       </td>
                       <td className="px-3 py-2.5">
                         {isMapped ? (

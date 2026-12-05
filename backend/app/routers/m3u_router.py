@@ -112,6 +112,7 @@ class M3uBulkUpdateRequest(BaseModel):
     enabled: Optional[bool] = None
     clear_mapping: bool = False
     epg_profile_id: Optional[str] = None
+    custom_group: Optional[str] = None
 
 
 class M3uGroupsToggleRequest(BaseModel):
@@ -352,20 +353,24 @@ def list_channels(
 
     visible_pool = []
     for ch in all_ch:
-        ch_group = (
-            (ch.get("custom_group") or "").strip()
-            or (ch.get("group_title") or "").strip()
-            or "Uncategorized"
-        )
-        if not include_disabled_groups and ch_group in disabled_by_source.get(ch["source_id"], set()):
+        src_group = (ch.get("group_title") or "").strip() or "Uncategorized"
+        if not include_disabled_groups and src_group in disabled_by_source.get(ch["source_id"], set()):
             continue
         visible_pool.append(ch)
 
     groups = sorted(
         {
-            (c.get("custom_group") or c.get("group_title") or "").strip()
+            g
             for c in visible_pool
-            if (c.get("custom_group") or c.get("group_title") or "").strip()
+            for g in ((c.get("group_title") or "").strip(), (c.get("custom_group") or "").strip())
+            if g
+        }
+    )
+    output_groups = sorted(
+        {
+            ((c.get("custom_group") or "").strip() or (c.get("group_title") or "").strip())
+            for c in visible_pool
+            if ((c.get("custom_group") or "").strip() or (c.get("group_title") or "").strip())
         }
     )
 
@@ -380,8 +385,9 @@ def list_channels(
             continue
         if status == "disabled" and ch["enabled"]:
             continue
-        ch_group = (ch.get("custom_group") or ch.get("group_title") or "").strip()
-        if grp and ch_group != grp:
+        src_group = (ch.get("group_title") or "").strip()
+        out_group = (ch.get("custom_group") or "").strip()
+        if grp and src_group != grp and out_group != grp:
             continue
         if q_low:
             hay = " ".join(
@@ -391,7 +397,8 @@ def list_channels(
                     ch.get("tvg_id", ""),
                     ch.get("tvg_chno", ""),
                     ch.get("custom_chno", ""),
-                    ch_group,
+                    src_group,
+                    out_group,
                     ch.get("epg_profile_id") or "",
                     ch.get("epg_channel_id") or "",
                 ]
@@ -406,6 +413,7 @@ def list_channels(
         "total": len(visible_pool),
         "filtered": len(ordered),
         "groups": groups,
+        "output_groups": output_groups,
         "channels": ordered,
         "summary": get_combined_summary(),
     }
@@ -491,6 +499,8 @@ def bulk_update_channels(payload: M3uBulkUpdateRequest):
     updates: Dict[str, Any] = {}
     if payload.enabled is not None:
         updates["enabled"] = payload.enabled
+    if payload.custom_group is not None:
+        updates["custom_group"] = payload.custom_group.strip()
     if payload.clear_mapping:
         updates["epg_profile_id"] = None
         updates["epg_channel_id"] = ""

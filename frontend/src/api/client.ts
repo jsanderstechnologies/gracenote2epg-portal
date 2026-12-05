@@ -420,6 +420,7 @@ export const api = {
       total: number;
       filtered: number;
       groups: string[];
+      output_groups?: string[];
       channels: M3uChannel[];
       summary: M3uCombinedSummary;
     }>(`/api/m3u/channels?${qs.toString()}`);
@@ -457,6 +458,7 @@ export const api = {
     enabled?: boolean;
     clear_mapping?: boolean;
     epg_profile_id?: string | null;
+    custom_group?: string;
   }) =>
     request<{ updated: number; summary: M3uCombinedSummary }>('/api/m3u/channels/bulk', {
       method: 'POST',

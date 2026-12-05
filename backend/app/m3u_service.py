@@ -840,24 +840,20 @@ def auto_match_m3u_channels(
     scanned_groups: set[str] = set()
 
     for ch in channels:
-        eff_group = (
-            (ch.get("custom_group") or "").strip()
-            or (ch.get("group_title") or "").strip()
-            or "Uncategorized"
-        )
-        if eff_group in disabled_groups_by_source.get(ch["source_id"], set()):
+        src_group = (ch.get("group_title") or "").strip() or "Uncategorized"
+        if src_group in disabled_groups_by_source.get(ch["source_id"], set()):
             continue
-        if group_filter_set and eff_group not in group_filter_set:
+        if group_filter_set and src_group not in group_filter_set:
             continue
 
         total_scanned += 1
-        scanned_groups.add(eff_group)
+        scanned_groups.add(src_group)
 
         if not overwrite_existing and ch.get("epg_profile_id") and ch.get("epg_channel_id"):
             already_mapped += 1
             continue
 
-        found = _match_channel_against_index(ch, eff_group, idx, match_by_number=match_by_number)
+        found = _match_channel_against_index(ch, src_group, idx, match_by_number=match_by_number)
         if found:
             db.update_m3u_channel(
                 ch["id"],
@@ -1075,12 +1071,8 @@ def get_combined_summary() -> Dict[str, Any]:
     for c in all_source_channels:
         if c.get("epg_profile_id") and c.get("epg_channel_id"):
             continue
-        eff_grp = (
-            (c.get("custom_group") or "").strip()
-            or (c.get("group_title") or "").strip()
-            or "Uncategorized"
-        )
-        if eff_grp in disabled_by_source.get(c["source_id"], set()):
+        src_grp = (c.get("group_title") or "").strip() or "Uncategorized"
+        if src_grp in disabled_by_source.get(c["source_id"], set()):
             continue
         unmapped_count += 1
     output_channels = resolve_output_channels()

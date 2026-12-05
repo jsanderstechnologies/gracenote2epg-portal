@@ -968,20 +968,16 @@ def ai_match_m3u_channels(
     already_mapped = 0
     eligible_groups: set[str] = set()
     for ch in raw_channels:
-        eff_group = (
-            (ch.get("custom_group") or "").strip()
-            or (ch.get("group_title") or "").strip()
-            or "Uncategorized"
-        )
-        if eff_group in disabled_groups_by_source.get(ch["source_id"], set()):
+        src_group = (ch.get("group_title") or "").strip() or "Uncategorized"
+        if src_group in disabled_groups_by_source.get(ch["source_id"], set()):
             continue
-        if group_filter_set and eff_group not in group_filter_set:
+        if group_filter_set and src_group not in group_filter_set:
             continue
         if not overwrite_existing and ch.get("epg_profile_id") and ch.get("epg_channel_id"):
             already_mapped += 1
             continue
         eligible.append(ch)
-        eligible_groups.add(eff_group)
+        eligible_groups.add(src_group)
 
     total_eligible = len(eligible)
     truncated = total_eligible > max_channels

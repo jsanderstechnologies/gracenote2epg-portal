@@ -2427,6 +2427,101 @@ http://iptv.local/mystery.ts
     assert isinstance(r_none.json()["candidates"], list)
 
 
+def test_bulk_output_and_xtream_group_assignment_preserves_source_groups(client):
+    """Verify multi-channel Output/XC group assignment creates/uses groups ONLY in /playlist.m3u,
+    /get.php, and Xtream Codes without altering upstream Playlist Groups.
+    """
+    assert client.post("/api/profiles", json={"id": "directv", "name": "DirecTV"}).status_code == 201
+    profile_paths("default")["xmltv_file"].write_text(SAMPLE_XMLTV, encoding="utf-8")
+    profile_paths("directv")["xmltv_file"].write_text(SAMPLE_XMLTV_SECOND, encoding="utf-8")
+
+    m3u = """#EXTM3U
+#EXTINF:-1 tvg-chno="5.1" group-title="Src Locals",KGTV HD
+http://iptv.local/kgtv.ts
+#EXTINF:-1 tvg-chno="8.1" group-title="Src Locals",KFMB HD
+http://iptv.local/kfmb.ts
+#EXTINF:-1 tvg-chno="206" group-title="Src Sports",ESPN HD
+http://iptv.local/espn.ts
+"""
+    add = client.post(
+        "/api/m3u/sources/paste",
+        json={"id": "grp-out", "name": "Group Out Src", "content": m3u, "auto_match": True},
+    )
+    assert add.status_code == 201
+    assert add.json()["auto_match"]["matched"] == 3
+
+    chs = {c["name"]: c for c in client.get("/api/m3u/channels?source_id=grp-out").json()["channels"]}
+    kgtv_id = chs["KGTV HD"]["id"]
+    espn_id = chs["ESPN HD"]["id"]
+    kfmb_id = chs["KFMB HD"]["id"]
+
+    # 1. Select KGTV + ESPN and assign to a brand-new Output/XC group "My Favorites"
+    b1 = client.post(
+        "/api/m3u/channels/bulk",
+        json={"channel_ids": [kgtv_id, espn_id], "custom_group": "My Favorites"},
+    )
+    assert b1.status_code == 200
+    assert b1.json()["updated"] == 2
+
+    # Upstream Playlist Groups MUST remain untouched (source groups only!)
+    src_groups = [g["group"] for g in client.get("/api/m3u/groups?source_id=grp-out").json()["groups"]]
+    assert src_groups == ["Src Locals", "Src Sports"]
+    assert "My Favorites" not in src_groups
+
+    # output_groups includes "My Favorites" and remaining effective group "Src Locals"
+    ch_list_resp = client.get("/api/m3u/channels?source_id=grp-out").json()
+    assert "My Favorites" in ch_list_resp["output_groups"]
+    assert "Src Locals" in ch_list_resp["output_groups"]
+
+    # /playlist.m3u reflects "My Favorites" for KGTV & ESPN, and "Src Locals" for KFMB
+    m3u_out = client.get("/playlist.m3u").text
+    assert m3u_out.count('group-title="My Favorites"') == 2
+    assert m3u_out.count('group-title="Src Locals"') == 1
+    assert 'group-title="Src Sports"' not in m3u_out
+
+    # Xtream Codes categories & live streams reflect "My Favorites"
+    client.put(
+        "/api/xtream/config",
+        json={"enabled": True, "username": "xcu", "password": "xcp", "stream_mode": "redirect"},
+    )
+    xc_cats = client.get(
+        "/player_api.php",
+        params={"username": "xcu", "password": "xcp", "action": "get_live_categories"},
+    ).json()
+    cat_by_name = {c["category_name"]: c["category_id"] for c in xc_cats}
+    assert set(cat_by_name.keys()) == {"My Favorites", "Src Locals"}
+
+    fav_streams = client.get(
+        "/player_api.php",
+        params={
+            "username": "xcu",
+            "password": "xcp",
+            "action": "get_live_streams",
+            "category_id": cat_by_name["My Favorites"],
+        },
+    ).json()
+    assert len(fav_streams) == 2
+
+    # 2. Add KFMB to the existing "My Favorites" Output/XC group
+    b2 = client.post(
+        "/api/m3u/channels/bulk",
+        json={"channel_ids": [kfmb_id], "custom_group": "My Favorites"},
+    )
+    assert b2.status_code == 200
+    assert client.get("/playlist.m3u").text.count('group-title="My Favorites"') == 3
+
+    # 3. Reset all 3 back to their original source playlist groups
+    b3 = client.post(
+        "/api/m3u/channels/bulk",
+        json={"channel_ids": [kgtv_id, espn_id, kfmb_id], "custom_group": ""},
+    )
+    assert b3.status_code == 200
+    m3u_reset = client.get("/playlist.m3u").text
+    assert 'group-title="My Favorites"' not in m3u_reset
+    assert m3u_reset.count('group-title="Src Locals"') == 2
+    assert m3u_reset.count('group-title="Src Sports"') == 1
+
+
 
 
 

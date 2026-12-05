@@ -588,16 +588,12 @@ class Database:
                     )
                     updated += 1
                 else:
-                    eff_group = (
-                        (ch.get("custom_group") or "").strip()
-                        or (ch.get("group_title") or "").strip()
-                        or "Uncategorized"
-                    )
+                    src_group = (ch.get("group_title") or "").strip() or "Uncategorized"
                     has_epg = bool(
                         (ch.get("epg_profile_id") or "").strip()
                         and (ch.get("epg_channel_id") or "").strip()
                     )
-                    ch_enabled = has_epg and bool(ch.get("enabled", True)) and (eff_group not in disabled_groups)
+                    ch_enabled = has_epg and bool(ch.get("enabled", True)) and (src_group not in disabled_groups)
                     conn.execute(
                         """
                         INSERT INTO m3u_channels (
@@ -672,7 +668,7 @@ class Database:
             rows = conn.execute(
                 f"""
                 SELECT
-                    COALESCE(NULLIF(TRIM(custom_group), ''), NULLIF(TRIM(group_title), ''), 'Uncategorized') AS grp,
+                    COALESCE(NULLIF(TRIM(group_title), ''), 'Uncategorized') AS grp,
                     COUNT(*) AS total_count,
                     SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS enabled_count,
                     SUM(CASE WHEN epg_profile_id IS NOT NULL AND TRIM(epg_profile_id) != '' AND epg_channel_id IS NOT NULL AND TRIM(epg_channel_id) != '' THEN 1 ELSE 0 END) AS mapped_count,
@@ -719,7 +715,7 @@ class Database:
             return 0
 
         now = utc_now_iso()
-        grp_expr = "COALESCE(NULLIF(TRIM(custom_group), ''), NULLIF(TRIM(group_title), ''), 'Uncategorized')"
+        grp_expr = "COALESCE(NULLIF(TRIM(group_title), ''), 'Uncategorized')"
         total_updated = 0
         affected_sources: set[str] = set()
 
@@ -875,16 +871,8 @@ class Database:
             if not is_mapped:
                 filtered_updates["enabled"] = False
             elif "enabled" not in filtered_updates and not was_mapped:
-                # Newly assigned an EPG -> automatically enable unless its group is disabled
-                eff_group = (
-                    (
-                        filtered_updates.get("custom_group")
-                        if "custom_group" in filtered_updates
-                        else cur_row["custom_group"]
-                    )
-                    or cur_row["group_title"]
-                    or "Uncategorized"
-                ).strip()
+                # Newly assigned an EPG -> automatically enable unless its source group is disabled
+                src_group = (cur_row["group_title"] or "").strip() or "Uncategorized"
                 try:
                     scfg = json.loads(cur_row["source_config"] or "{}")
                     disabled_grps = {
@@ -894,7 +882,7 @@ class Database:
                     } if isinstance(scfg, dict) else set()
                 except json.JSONDecodeError:
                     disabled_grps = set()
-                if eff_group not in disabled_grps:
+                if src_group not in disabled_grps:
                     filtered_updates["enabled"] = True
 
             fields = []
